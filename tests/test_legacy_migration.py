@@ -5,14 +5,18 @@ import copy
 import hashlib
 import hmac
 import json
-import tempfile
+import os
+import shutil
+import socket
+import ssl
+import subprocess
 import sys
+import tempfile
 import unittest
+import venv
 from pathlib import Path
-from unittest.mock import patch
 from typing import Any, cast
-
-from dispatch_core.worker import Worker
+from unittest.mock import patch
 
 from dispatch_core import (
     database,
@@ -23,6 +27,7 @@ from dispatch_core import (
     setup,
     workloads,
 )
+from dispatch_core.worker import Worker
 
 
 class LegacyMigrationTests(unittest.TestCase):
@@ -195,7 +200,7 @@ class LegacyMigrationTests(unittest.TestCase):
                     "active.json",
                 )
             )
-            old = {
+            old: dict[str, Any] = {
                 "schema": "dispatch-kind-v1",
                 "lane": self.lane,
                 "binding": self.binding,
@@ -267,6 +272,30 @@ class LegacyMigrationTests(unittest.TestCase):
                     {"lane": self.lane, "nonce": nonce, "report": self.report}
                 )
 
+            def changed_registration(
+                *_args: object, **_kwargs: object
+            ) -> dict[str, str]:
+                with database.transaction(journal) as db:
+                    db.execute(
+                        "UPDATE registrations SET revision=4 WHERE lane=?",
+                        ("prior-v1",),
+                    )
+                return fresh
+
+            with patch.object(
+                renewal, "_materialize", side_effect=changed_registration
+            ):
+                with self.assertRaisesRegex(ValueError, "registration changed"):
+                    handler(packet())
+            with database.transaction(journal) as db:
+                self.assertIsNone(
+                    db.execute(
+                        "SELECT * FROM registrations WHERE lane=?", (self.lane,)
+                    ).fetchone()
+                )
+                db.execute(
+                    "UPDATE registrations SET revision=3 WHERE lane=?", ("prior-v1",)
+                )
             with patch.object(renewal, "_materialize", return_value=fresh):
                 first = packet()
                 handler(first)
@@ -421,6 +450,266 @@ class LegacyMigrationTests(unittest.TestCase):
                 poller.require_drained_lane(
                     config, self.lane, legacy_binding=self.binding
                 )
+
+    def test_installed_mtls_source_migration_and_retry(self) -> None:
+        if os.environ.get("DISPATCH_TEST_INSTALLED_MIGRATION") != "1":
+            with tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                environment = root / "venv"
+                venv.EnvBuilder(with_pip=False).create(environment)
+                python = environment / "bin/python"
+                site = Path(
+                    subprocess.check_output(
+                        [
+                            str(python),
+                            "-I",
+                            "-c",
+                            "import sysconfig; print(sysconfig.get_path('purelib'))",
+                        ],
+                        text=True,
+                    ).strip()
+                )
+                source = Path(__file__).resolve().parents[1]
+                for package in ("dispatch_core", "verified_tooling"):
+                    shutil.copytree(
+                        source / package,
+                        site / package,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git"),
+                    )
+                tests = site / "tests"
+                tests.mkdir()
+                (tests / "__init__.py").write_text("")
+                for name in ("test_legacy_migration.py", "test_roundtrip.py"):
+                    shutil.copyfile(source / "tests" / name, tests / name)
+                env = {
+                    "PATH": os.environ["PATH"],
+                    "HOME": str(root),
+                    "DISPATCH_TEST_INSTALLED_MIGRATION": "1",
+                }
+                process = subprocess.run(
+                    [
+                        str(python),
+                        "-IB",
+                        "-m",
+                        "unittest",
+                        "tests.test_legacy_migration.LegacyMigrationTests.test_installed_mtls_source_migration_and_retry",
+                    ],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+            return
+        from dispatch_core import transport
+        from tests.test_roundtrip import identity
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            project, producer_project, contract_dir = (
+                root / name
+                for name in ("worker-project", "producer-project", "contracts")
+            )
+            for directory in (project, producer_project, contract_dir):
+                directory.mkdir(mode=0o700)
+            server, client = (
+                ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER),
+                ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT),
+            )
+            server_cert, server_pin = identity(root, "server", server)
+            client_cert, peer = identity(root, "client", client)
+            server.verify_mode = ssl.CERT_REQUIRED
+            server.load_verify_locations(cafile=client_cert)
+            client.load_verify_locations(cafile=server_cert)
+            key = os.urandom(32)
+            old = copy.deepcopy(self.raw)
+            old["cwd"] = str(project)
+            old["argv"][5] = old["validator"][5] = str(project)
+            binding = workloads.fingerprint([self.lane, old])
+            _, inputs, templates = legacy_migration.inspect(self.lane, old, binding)
+            source_template = [
+                "{runtime}",
+                "-IB",
+                "-m",
+                legacy_migration.MODULE,
+                "--repo",
+                "{project}",
+                "--origin",
+                "{origin}",
+                "--anchor",
+                "{anchor}",
+            ]
+            producer_digest = workloads.capability_digest(
+                {"source_argv": source_template}, Path(sys.executable), producer_project
+            )
+            shell = self.policy["contract"] | {
+                "inputs": inputs,
+                "producer": producer_digest,
+            }
+            executor = workloads.capability_digest(
+                templates, Path(sys.executable), project
+            )
+            nc_contract = self.contract | {
+                "lane": "prior-v1",
+                "revision": 3,
+                "inputs": inputs,
+                "executor": executor,
+            }
+            nc_path = contract_dir / "nc.json"
+            setup.publish_file(nc_path, routing.encode(nc_contract), 0o600)
+            runtime_hash = hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
+            nc_target = {
+                "contract": str(nc_path),
+                "contract_sha256": workloads.fingerprint(nc_contract),
+                "capability": nc_contract["capability"],
+                "project": str(project),
+                "runtime": sys.executable,
+                "executable_sha256": runtime_hash,
+                **templates,
+            }
+            workloads.resolve("prior-v1", nc_target, producer=False)
+            worker, cfg = root / "worker.json", root / "intake.json"
+            setup.publish_file(
+                worker,
+                routing.encode({"targets": {self.lane: old, "prior-v1": nc_target}}),
+                0o600,
+            )
+            setup.publish_file(
+                cfg,
+                routing.encode(
+                    {
+                        "lanes": [self.lane],
+                        "local_pin": peer,
+                        "worker_config": str(worker),
+                        "legacy_contract_dir": str(contract_dir),
+                        "legacy_registration_lanes": {self.lane: "prior-v1"},
+                        "server_name": "server",
+                    }
+                ),
+                0o600,
+            )
+            legacy_kind = {
+                "schema": "dispatch-kind-v1",
+                "lane": self.lane,
+                "binding": binding,
+                "caps": shell["caps"],
+                "executable_sha256": runtime_hash,
+                "project": str(producer_project),
+                "source_argv": [
+                    sys.executable,
+                    "-IB",
+                    "-m",
+                    legacy_migration.MODULE,
+                    "--repo",
+                    str(producer_project),
+                    "--origin",
+                    inputs["origin"],
+                    "--anchor",
+                    inputs["anchor"],
+                ],
+            }
+            producer = {
+                "contract": str(contract_dir / "producer-placeholder"),
+                "contract_sha256": "0" * 64,
+                "capability": shell["capability"],
+                "project": str(producer_project),
+                "runtime": sys.executable,
+                "executable_sha256": runtime_hash,
+                "source_argv": source_template,
+            }
+            release, package = (
+                workloads.installed_digest("dispatch_core"),
+                workloads.installed_digest("verified_tooling"),
+            )
+            policy = {
+                "schema": "dispatch-legacy-source-migration-v1",
+                "peer": peer,
+                "old_binding": binding,
+                "registered_lane": "prior-v1",
+                "registered_revision": 3,
+                "release": release,
+                "package": package,
+                "old_producer_sha256": workloads.fingerprint(legacy_kind),
+                "contract": shell,
+            }
+            previous, producer_file, active, authority, journal = (
+                root / name
+                for name in (
+                    "old.json",
+                    "producer.json",
+                    "active.json",
+                    "authority.json",
+                    "journal.sqlite",
+                )
+            )
+            for path, data in (
+                (previous, legacy_kind),
+                (producer_file, producer),
+                (active, legacy_kind),
+                (
+                    authority,
+                    {
+                        "previous": str(previous),
+                        "producer": str(producer_file),
+                        "active": str(active),
+                        "policy": policy,
+                    },
+                ),
+            ):
+                setup.publish_file(path, routing.encode(data), 0o600)
+            measurement = {
+                "peer": peer,
+                "release": release,
+                "package": package,
+                "runtime": runtime_hash,
+                "project": hashlib.sha256(str(project).encode()).hexdigest(),
+            }
+            with database.transaction(journal) as db:
+                db.execute(
+                    "CREATE TABLE registrations(peer TEXT,lane TEXT,revision INTEGER,binding TEXT,measurement TEXT,PRIMARY KEY(peer,lane))"
+                )
+                db.execute(
+                    "INSERT INTO registrations VALUES(?,?,?,?,?)",
+                    (
+                        peer,
+                        "prior-v1",
+                        3,
+                        nc_target["contract_sha256"],
+                        workloads.fingerprint(measurement),
+                    ),
+                )
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                service = transport.Intake(
+                    server,
+                    listener,
+                    {
+                        peer: (
+                            renewal.handler(journal, peer, key, self.lane, authority),
+                        )
+                    },
+                )
+                service.start()
+                try:
+                    address, port = listener.getsockname()
+                    with patch(
+                        "dispatch_core.sender.connection",
+                        return_value=(address, port, client, server_pin, key),
+                    ):
+                        renewal.migrate_legacy(cfg, self.lane, binding)
+                        renewal.migrate_legacy(cfg, self.lane, binding)
+                finally:
+                    service.stop()
+            target = cast(
+                dict[str, dict[str, Any]], setup.private_json(worker)["targets"]
+            )[self.lane]
+            self.assertEqual(
+                target["contract_sha256"], setup.private_json(active)["contract_sha256"]
+            )
+            workloads.resolve(self.lane, target, producer=False)
+            workloads.resolve(self.lane, setup.private_json(active), producer=True)
 
     def test_manual_entrypoint_requires_operator_approval_and_lock(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

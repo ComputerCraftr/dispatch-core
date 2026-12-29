@@ -719,7 +719,7 @@ def migrate_lane(config: Path, lane: str) -> None:
     migrations = setup.private_json(config).get("legacy_migrate_lanes", {})
     if not isinstance(migrations, dict) or lane not in settings.lanes:
         raise ValueError("invalid legacy migration lanes")
-    binding = migrations.get(lane)
+    binding = cast(dict[str, object], migrations).get(lane)
     if not isinstance(binding, str) or re.fullmatch("[0-9a-f]{64}", binding) is None:
         raise ValueError("legacy migration not approved")
     with exclusive(settings):

@@ -309,11 +309,7 @@ def verify_renewal(
     if (
         not {"origin", "anchor", "selection"} <= old_inputs.keys()
         or old_inputs.keys() != new_inputs.keys()
-        or any(
-            old_inputs[k] != new_inputs[k]
-            for k in old_inputs
-            if k != "selection"
-        )
+        or any(old_inputs[k] != new_inputs[k] for k in old_inputs if k != "selection")
     ):
         raise ValueError("renewal inputs changed")
     templates = fields(rules["templates"], {"argv", "validator"})

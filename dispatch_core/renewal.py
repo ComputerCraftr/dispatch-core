@@ -122,13 +122,20 @@ def _accept_legacy(
             "SELECT peer,lane,revision,binding,measurement FROM registrations WHERE peer=? AND lane=?",
             (peer, policy["registered_lane"]),
         ).fetchone()
-        contract = legacy_migration.verify(
-            lane, report["legacy"], report, policy, row, peer
-        )
-        fresh = _materialize(producer, contract, producer=True)
-        raw = routing.encode(contract)
-        if len(raw) > 8160:
-            raise ValueError("oversized registration reply")
+    contract = legacy_migration.verify(
+        lane, report["legacy"], report, policy, row, peer
+    )
+    fresh = _materialize(producer, contract, producer=True)
+    raw = routing.encode(contract)
+    if len(raw) > 8160:
+        raise ValueError("oversized registration reply")
+    with database.transaction(journal) as db:
+        current = db.execute(
+            "SELECT peer,lane,revision,binding,measurement FROM registrations WHERE peer=? AND lane=?",
+            (peer, policy["registered_lane"]),
+        ).fetchone()
+        if current != row:
+            raise ValueError("prior installation registration changed")
         target_row = db.execute(
             "SELECT revision,binding,measurement FROM registrations WHERE peer=? AND lane=?",
             (peer, lane),
@@ -160,6 +167,7 @@ def handler(
     policy = trusted["policy"]
     if not isinstance(policy, dict):
         raise ValueError("invalid renewal policy")
+    policy = cast(dict[str, Any], policy)
     legacy = policy.get("schema") == "dispatch-legacy-source-migration-v1"
     if not legacy:
         policy = fields(
@@ -323,10 +331,13 @@ def migrate_legacy(config: Path, lane: str, binding: str) -> None:
     if not isinstance(targets, dict) or lane not in targets:
         raise ValueError("missing migration target")
     local = cast(dict[str, object], targets)[lane]
-    if isinstance(local, dict) and "contract" in local:
-        workloads.resolve(lane, local, producer=False)
+    if not isinstance(local, dict):
+        raise ValueError("invalid migration target")
+    target = cast(dict[str, object], local)
+    if "contract" in target:
+        workloads.resolve(lane, target, producer=False)
         return
-    old, _, templates = legacy_migration.inspect(lane, local, binding)
+    old, _, templates = legacy_migration.inspect(lane, target, binding)
     project = Path(old["cwd"])
     if project.resolve(strict=True) != project or not project.is_dir():
         raise ValueError("noncanonical migration project")
@@ -344,37 +355,41 @@ def migrate_legacy(config: Path, lane: str, binding: str) -> None:
     ):
         raise ValueError("invalid migration contract directory")
     registrations = cfg.get("legacy_registration_lanes")
-    if not isinstance(registrations, dict) or not isinstance(
-        registrations.get(lane), str
-    ):
+    if not isinstance(registrations, dict):
         raise ValueError("missing existing installation lane")
-    registered_lane = registrations[lane]
+    registered_lane = cast(dict[str, object], registrations).get(lane)
+    if not isinstance(registered_lane, str):
+        raise ValueError("missing existing installation lane")
     if registered_lane == lane or registered_lane not in targets:
         raise ValueError("invalid existing installation lane")
     registered = cast(dict[str, object], targets)[registered_lane]
     if not isinstance(registered, dict):
         raise ValueError("missing existing installed target")
+    registered = cast(dict[str, Any], registered)
     workloads.resolve(registered_lane, registered, producer=False)
     for field in ("argv", "validator"):
-        command = registered.get(field)
+        command: object = registered.get(field)
         if (
             not isinstance(command, list)
-            or len(command) < 4
-            or command[1:3] != ["-IB", "-m"]
-            or not isinstance(command[3], str)
-            or not command[3].startswith("verified_tooling.")
+            or len(cast(list[object], command)) < 4
+            or cast(list[object], command)[1:3] != ["-IB", "-m"]
+            or not isinstance(cast(list[object], command)[3], str)
+            or not cast(str, cast(list[object], command)[3]).startswith(
+                "verified_tooling."
+            )
         ):
             raise ValueError("existing lane uses a different package")
     if registered.get("runtime") != sys.executable or not isinstance(
         registered.get("project"), str
     ):
         raise ValueError("existing lane uses a different installation")
+    registered_project = cast(str, registered["project"])
     report = dict(
         peer=cfg["local_pin"],
         release=workloads.installed_digest("dispatch_core"),
         registered_lane=registered_lane,
         registered_binding=registered["contract_sha256"],
-        registered_project=routing.digest(registered["project"].encode()),
+        registered_project=routing.digest(registered_project.encode()),
         project=routing.digest(str(project).encode()),
         runtime=routing.digest(Path(sys.executable).read_bytes()),
         package=workloads.installed_digest("verified_tooling"),
