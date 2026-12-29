@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -20,6 +20,7 @@ from unittest.mock import patch
 if TYPE_CHECKING or sys.platform == "linux":
     from dispatch_core import guardian_binding as bridge
     from dispatch_core import lease_guard, routing
+    from verified_tooling.process import guardian_seal
     from verified_tooling.process import guardian_service as service
     from verified_tooling.process.process_group import run_group
 
@@ -100,6 +101,7 @@ class BindingTests(unittest.TestCase):
             "8" * 64,
             "9" * 64,
             "a" * 64,
+            "c" * 64,
         )
         return bridge.Admission(
             self.root / "never-used",
@@ -290,3 +292,53 @@ class BindingTests(unittest.TestCase):
         ):
             self.fail()
         self.publish.assert_not_called()
+
+    def test_verified_socket_reaches_shared_supervisor(self) -> None:
+        a = self.admission()
+        packet = self.send(a)
+        with patch.object(service, "serve", return_value=11) as serve:
+            result = a.serve_bound(self.server, 222, 222, 64, lambda _: nullcontext())
+        self.assertEqual(result, 11)
+        self.assertEqual(self.server.recv(65), packet)
+        serve.assert_called_once_with(self.server, os.getuid(), 222, 222, 64)
+
+    def test_stale_before_seal_never_serves(self) -> None:
+        a = self.admission()
+        self.send(a)
+        self.lease.return_value = ("expired", 0)
+        with (
+            patch.object(service, "serve") as serve,
+            patch.object(service, "verify_seal") as seal,
+        ):
+            with self.assertRaises(lease_guard.LeaseLost):
+                a.serve_bound(self.server, 222, 222, 64, lambda _: nullcontext())
+        seal.assert_not_called()
+        serve.assert_not_called()
+        self.publish.assert_not_called()
+
+    def test_lease_lost_after_seal_never_publishes(self) -> None:
+        a = self.admission()
+        self.send(a)
+        self.lease.side_effect = [("active", self.now + 10**10), ("expired", 0)]
+        with self.assertRaises(lease_guard.LeaseLost), a.bind(self.server):
+            self.fail()
+        self.publish.assert_not_called()
+
+    def test_modified_site_or_startup_rejected(self) -> None:
+        module = self.root / "module.py"
+        startup = self.root / "site.pth"
+        with (
+            patch.object(service, "trusted"),
+            patch.object(guardian_seal, "runtime_mount"),
+            patch.object(guardian_seal, "_owned", return_value=True),
+        ):
+            for path in (module, startup):
+                path.write_text("original")
+                path.chmod(0o600)
+            original = guardian_seal.measure(self.root)
+            bridge.verify_environment(self.root, original)
+            for path in (module, startup):
+                path.write_text("changed")
+                with self.assertRaises(PermissionError):
+                    bridge.verify_environment(self.root, original)
+                path.write_text("original")

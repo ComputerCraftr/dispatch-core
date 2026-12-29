@@ -10,12 +10,12 @@ import select
 import socket
 import time
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from verified_tooling.process import guardian_seal, linux_guardian
 from verified_tooling.process import guardian_service as service
-from verified_tooling.process import linux_guardian
 
 from . import lease_guard, routing
 
@@ -44,6 +44,7 @@ class Approval:
     adapter: str
     interpreter: str
     runtime: str
+    launcher_environment: str
 
     def request(self, offer: routing.Offer, scratch: Path) -> bytes:
         data = json.loads(offer.parameters)
@@ -172,6 +173,18 @@ def verify_launch_image(pid: int, policy: Approval) -> None:
         != b"\0".join(map(os.fsencode, _ARGS)) + b"\0"
     ):
         raise PermissionError("unapproved launcher image")
+    verify_environment(_PYTHON.parent.parent, policy.launcher_environment)
+
+
+def verify_environment(root: Path, expected: str) -> None:
+    """Require a sealed launcher environment, including site and startup files."""
+    service.trusted(root)
+    guardian_seal.runtime_mount(root, Path("/proc/self/mountinfo").read_text())
+    if (
+        not re.fullmatch("[a-f0-9]{64}", expected)
+        or guardian_seal.measure(root) != expected
+    ):
+        raise PermissionError("unapproved launcher environment")
 
 
 @dataclass(frozen=True)
@@ -220,7 +233,16 @@ class Admission:
                 self.policy.runtime,
                 self.snapshot,
             )
+            state, initial = lease_guard.request_deadline(self.config, self.offer)
+            if state != "active":
+                raise lease_guard.LeaseLost("inactive initial guardian lease")
+            initial = min(initial, self.started_ns + 680_000_000_000)
+            replace(item, deadline_ns=initial).check(
+                pid, self.launcher.ticks, packet, self.launcher.boot
+            )
             service.verify_seal(item)
+            if time.monotonic_ns() >= initial:
+                raise lease_guard.LeaseLost("guardian lease elapsed during seal check")
             stopped = False
 
             def refresh() -> service.Permit:
@@ -238,6 +260,8 @@ class Admission:
                 self.launcher.check(pid, fd)
                 current = replace(item, deadline_ns=deadline)
                 current.check(pid, self.launcher.ticks, packet, self.launcher.boot)
+                if not item.deadline_ns and time.monotonic_ns() >= initial:
+                    raise lease_guard.LeaseLost("initial guardian lease elapsed")
                 if deadline > item.deadline_ns:
                     service.publish_authorized(current, renew=bool(item.deadline_ns))
                     item = current
@@ -251,3 +275,17 @@ class Admission:
         finally:
             stopped = True
             os.close(fd)
+
+    def serve_bound(
+        self,
+        conn: socket.socket,
+        uid: int,
+        gid: int,
+        pids: int,
+        renewals: Callable[
+            [Callable[[], service.Permit]], AbstractContextManager[None]
+        ],
+    ) -> int:
+        """Run VT on the same authenticated socket under the controller's lease loop."""
+        with self.bind(conn) as refresh, renewals(refresh):
+            return service.serve(conn, self.control_uid, uid, gid, pids)
