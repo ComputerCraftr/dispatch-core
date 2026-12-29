@@ -166,7 +166,7 @@ def _accept_legacy(
     return raw
 
 
-def _accept_stage(
+def accept_stage(
     journal: Path,
     peer: str,
     lane: str,
@@ -271,7 +271,7 @@ def _registered_response(
     if not derived and previous["lane"] != lane:
         raise ValueError("wrong predecessor lane")
     if derived:
-        raw = _accept_stage(
+        raw = accept_stage(
             journal,
             peer,
             lane,

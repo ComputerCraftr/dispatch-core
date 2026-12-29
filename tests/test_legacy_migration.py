@@ -167,7 +167,9 @@ class LegacyMigrationTests(unittest.TestCase):
             "templates": "authenticated-legacy-v1",
             "contract": fresh,
         }
-        report = {k: self.report[k] for k in ("peer", "release", "project", "runtime")}
+        report: dict[str, Any] = {
+            k: self.report[k] for k in ("peer", "release", "project", "runtime")
+        }
         report["package"] = policy["package"]
         report["templates"] = templates
         with tempfile.TemporaryDirectory() as directory:

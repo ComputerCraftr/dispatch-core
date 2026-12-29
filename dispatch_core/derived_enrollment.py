@@ -24,9 +24,12 @@ def _selection(raw: str, caps: object) -> None:
     ):
         raise ValueError("invalid stage role")
     paths = selection["paths"]
-    if not isinstance(paths, list) or any(not isinstance(p, str) for p in paths):
+    if not isinstance(paths, list):
         raise ValueError("invalid stage path selection")
-    selected_paths = cast(list[str], paths)
+    values = cast(list[object], paths)
+    if any(not isinstance(p, str) for p in values):
+        raise ValueError("invalid stage path selection")
+    selected_paths = cast(list[str], values)
     validate_paths(tuple(selected_paths))
     if len(set(selected_paths)) != len(selected_paths) or any(
         path == "verified_tooling" or path.startswith("verified_tooling/")

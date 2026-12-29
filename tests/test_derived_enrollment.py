@@ -158,7 +158,7 @@ class DerivedTests(unittest.TestCase):
                 patch.object(renewal, "_materialize", return_value=fresh),
             ):
                 for _ in range(2):
-                    raw = renewal._accept_stage(
+                    raw = renewal.accept_stage(
                         journal,
                         self.report["peer"],
                         self.shell["lane"],
@@ -179,7 +179,7 @@ class DerivedTests(unittest.TestCase):
                     "https://github.com/test/wrong.git",
                 )
                 with self.assertRaisesRegex(ValueError, "unexpected source repository"):
-                    renewal._accept_stage(
+                    renewal.accept_stage(
                         journal,
                         self.report["peer"],
                         self.shell["lane"],
@@ -204,7 +204,7 @@ class DerivedTests(unittest.TestCase):
                 )
                 bad = self.report | {"runtime": "0" * 64}
                 with self.assertRaisesRegex(ValueError, "registration mismatch"):
-                    renewal._accept_stage(
+                    renewal.accept_stage(
                         journal,
                         self.report["peer"],
                         self.shell["lane"],
