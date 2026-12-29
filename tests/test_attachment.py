@@ -159,7 +159,7 @@ class AttachmentTests(unittest.TestCase):
                     "{project}",
                 ],
             }
-            contract = {
+            contract: dict[str, object] = {
                 "schema": "dispatch-workload-v1",
                 "lane": "unit-v1",
                 "revision": 1,
@@ -297,17 +297,15 @@ class AttachmentTests(unittest.TestCase):
                         self.assertEqual(bytes.fromhex(terminal["output"]), b"verified")
                         stale = dict(terminal["offer"], claim_gen=offer.claim_gen + 1)
                         with self.assertRaisesRegex(ValueError, "stale"):
-                            routing._finish(
-                                journal,
-                                ("unit-v1",),
-                                routing.encode(
+                            routing.handler(journal, ["unit-v1"], key, client_pin)(
+                                routing.RESULT
+                                + routing.encode(
                                     {
                                         "offer": stale,
                                         "passed": True,
                                         "output": b"verified".hex(),
                                     }
-                                ),
-                                client_pin,
+                                )
                             )
                         next_ticket = "1" * 64
                         next_task = routing.identity(

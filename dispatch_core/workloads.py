@@ -163,8 +163,8 @@ def _capability_fingerprint(
     )
 
 
-def _has_source_mode(value: object) -> bool:
-    return isinstance(value, dict) and "source_mode" in value
+def _has_field(value: object, key: str) -> bool:
+    return isinstance(value, dict) and key in value
 
 
 def _renew_contract(value: object, *, executor: bool) -> dict[str, Any]:
@@ -181,9 +181,9 @@ def _renew_contract(value: object, *, executor: bool) -> dict[str, Any]:
     }
     if executor:
         keys.add("executor")
-    if isinstance(value, dict) and "attachment" in value:
+    if _has_field(value, "attachment"):
         keys.add("attachment")
-    if _has_source_mode(value):
+    if _has_field(value, "source_mode"):
         keys.add("source_mode")
     data = fields(value, keys)
     if (

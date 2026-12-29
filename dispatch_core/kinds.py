@@ -8,6 +8,7 @@ import os
 import re
 import time
 from pathlib import Path
+from typing import cast
 
 from . import approval, outbox, routing, setup, workloads
 from .fields import arguments, fields, pairs
@@ -29,7 +30,7 @@ def submit(config: Path, lane: str, source_id: str | None = None) -> str:
         if policy.get("attachment") != "sha256-bytes-v1":
             raise ValueError("attachment not authorized for producer lane")
         names.add("attachment")
-    ids = fields(observed, names)
+    ids = fields(cast(object, observed), names)
     if source_id is not None:
         if policy["source_mode"] != "verified-history" or not re.fullmatch(
             "[0-9a-f]{40}", source_id

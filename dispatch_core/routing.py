@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import cast
 
 from . import cli, database, receipts, sender, setup, transport
 from .fields import fields, pairs, strings
@@ -57,7 +58,7 @@ def parameters(raw: bytes) -> bytes:
     names = ids | caps
     if isinstance(decoded, dict) and "attachment" in decoded:
         names.add("attachment")
-    data = fields(decoded, names)
+    data = fields(cast(object, decoded), names)
     for name in ids:
         width = 64 if name == "bundle" else 40
         if type(data[name]) is not str or not re.fullmatch(
@@ -171,10 +172,11 @@ def terminal_reference(value: object) -> tuple[str, str]:
     """Validate compact or legacy terminal identity without exposing payloads."""
     if not isinstance(value, dict):
         raise TypeError("invalid terminal offer")
-    if "parameters" in value:
-        offer = parse_offer(encode(value))
+    record = cast(dict[str, object], value)
+    if "parameters" in record:
+        offer = parse_offer(encode(record))
         return offer.task, offer.ticket
-    data = fields(value, {"lane", "ticket", "task", "binding", "worker", "claim_gen"})
+    data = fields(record, {"lane", "ticket", "task", "binding", "worker", "claim_gen"})
     lanes([data["lane"]])
     if (
         any(
