@@ -8,8 +8,10 @@ an independently verified retirement; queued work does not expire.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
 import secrets
 import sqlite3
 import stat
@@ -77,6 +79,34 @@ class Claim:
     pid: int
     start: str
     boot: str
+
+
+class RetiredFailure(Exception):
+    """Trusted callback signal, only after verified descendant and scratch retirement.
+
+    Ordinary exceptions, interruptions and uncertain cleanup must not use this.
+    """
+
+    def __init__(self, category: str, output: bytes):
+        if (
+            type(category) is not str
+            or re.fullmatch(r"[a-z][a-z0-9_]{0,63}", category) is None
+            or type(output) is not bytes
+            or len(output) > MAX_INPUT
+        ):
+            raise ValueError("invalid retired failure evidence")
+        super().__init__(category)
+        self.category = category
+        self.output = output
+
+    def receipt(self) -> bytes:
+        return _encode(
+            {
+                "schema": "dispatch-failure-v1",
+                "category": self.category,
+                "output_base64": base64.b64encode(self.output).decode("ascii"),
+            }
+        ).encode()
 
 
 Callback = Callable[[bytes, Claim], bytes]
@@ -302,16 +332,40 @@ class Worker:
             if not receipts.accept(db, claim.task, claim.nonce, "result", output):
                 raise ValueError("required result gate is incomplete")
 
+    def _fail(self, claim: Claim, failure: RetiredFailure) -> None:
+        """Commit only an exact live claim after trusted verified-retirement signal."""
+        if _identity() != (claim.pid, claim.start, claim.boot):
+            raise ValueError("claim belongs to another process")
+        evidence = failure.receipt()
+        if not 0 < len(evidence) <= MAX_OUTPUT:
+            raise ValueError("invalid failure receipt")
+        with self._db() as db:
+            self._fenced(db, claim)
+            db.execute(
+                "UPDATE worker_jobs SET output=? WHERE id=?", (evidence, claim.task)
+            )
+            db.execute(
+                "UPDATE work SET phase='failed',evidence=? WHERE id=?",
+                ("verified-retired-failure-v1", claim.task),
+            )
+
+    def _execute(self, claim: Claim, name: str, payload: bytes) -> None:
+        try:
+            result = self.callbacks[name](payload, claim)
+        except RetiredFailure as failure:
+            self._fail(claim, failure)
+            return
+        if type(result) is not bytes or not 0 < len(result) <= MAX_OUTPUT:
+            raise ValueError("invalid response; claim remains held")
+        self._finish(claim, result)
+
     def run_once(self, *, expected_task: str | None = None) -> Claim | None:
         """Execute one callback on this thread for main-thread supervisors."""
         claimed = self._claim(expected_task)
         if claimed is None:
             return None
         claim, name, payload = claimed
-        result = self.callbacks[name](payload, claim)
-        if type(result) is not bytes or not 0 < len(result) <= MAX_OUTPUT:
-            raise ValueError("invalid response; claim remains held")
-        self._finish(claim, result)
+        self._execute(claim, name, payload)
         return claim
 
     def start_once(self) -> tuple[Claim, threading.Thread] | None:
@@ -320,13 +374,12 @@ class Worker:
             return None
         claim, name, payload = claimed
 
-        def execute() -> None:
-            result = self.callbacks[name](payload, claim)
-            if type(result) is not bytes or len(result) > MAX_OUTPUT:
-                raise ValueError("invalid response; claim remains held")
-            self._finish(claim, result)
-
-        thread = threading.Thread(target=execute, name="dispatch-worker", daemon=False)
+        thread = threading.Thread(
+            target=self._execute,
+            args=(claim, name, payload),
+            name="dispatch-worker",
+            daemon=False,
+        )
         thread.start()
         return claim, thread
 
