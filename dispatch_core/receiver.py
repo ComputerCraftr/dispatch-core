@@ -20,7 +20,7 @@ from typing import Any
 
 from .cli import enqueue_bound
 from .completion import assignment, completion
-from .fields import pairs
+from .fields import fields, pairs
 from .receipt_keys import derive
 from .transport import Handler, Intake
 
@@ -185,6 +185,23 @@ def serve(config_path: Path) -> None:
         )
         for rule in cfg["rules"]
     )
+    for item in cfg.get("renewals", []):
+        from . import renewal
+
+        spec = fields(item, {"journal", "lane", "authority"})
+        journal = Path(spec["journal"])
+        if journal not in journals or not any(
+            rule["kind"] == "routes"
+            and rule["journal"] == str(journal)
+            and spec["lane"] in rule["lanes"]
+            for rule in cfg["rules"]
+        ):
+            raise ValueError("unapproved renewal lane")
+        handlers += (
+            renewal.handler(
+                journal, cfg["peer_pin"], key, spec["lane"], Path(spec["authority"])
+            ),
+        )
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.minimum_version = ssl.TLSVersion.TLSv1_3
     tls.verify_mode = ssl.CERT_REQUIRED

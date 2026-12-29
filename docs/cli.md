@@ -236,3 +236,28 @@ the paired tooling wheel's `git_support.source_revision` connectivity audit.
 It accepts published history above a configured anchor and runs no checked-out
 code. Configure both endpoints once. Changes to the command, authority,
 interpreter or budget require operator review.
+
+## Renew a bound installation
+
+Keep an immutable copy of the last acknowledged contract and producer file.
+For a drained upgrade, the receiver's private `renewals` list names the existing
+route journal, lane and absolute authority file. That file identifies the
+previous contract path, saved producer path and reviewed policy. Policy pins
+the peer, old and new module digests, installed Dispatch source digest,
+executor templates and next contract without its executor digest. Compute
+release fingerprints independently from the approved wheels. Never promote
+values from a registration request into the approval policy.
+
+On the executor, enable that existing lane in the private poller configuration
+under `renew_lanes`. Keep its old target declaration intact during staging.
+On startup under the poller lock the new environment measures its own
+interpreter, project path and installed modules. The peer must reproduce the
+old binding and pass the new policy over a single-use authenticated challenge.
+A changed interpreter or moved project needs a separate operator review.
+The broker records the accepted revision before replying. Retrying a lost
+reply uses a new challenge. This relies on the trusted peer and installer,
+without hardware attestation.
+
+The receiver stages the verified local producer next to its authority file
+with suffix `.accepted`. Activate it only after successful worker startup.
+Keep the old service and policy available for rollback until then.

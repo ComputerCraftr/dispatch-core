@@ -184,6 +184,15 @@ def serve(config: Path) -> None:
     """One foreground discovery PID; child claims remain durably fenced."""
     settings = read_settings(config)
     with exclusive(settings):
+        enabled = setup.private_json(config).get("renew_lanes", [])
+        if enabled:
+            from . import renewal
+
+            journal = settings.spool / "poller.sqlite"
+            for lane in routing.lanes(enabled):
+                if any(item.lane == lane for item in pending(journal)):
+                    raise ValueError("pending offers block capability switch")
+                renewal.renew(config, lane)
         _loop(config, settings)
 
 
