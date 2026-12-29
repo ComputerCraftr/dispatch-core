@@ -10,6 +10,8 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
+CACHE_INTENT = "cache-retirement-active.json"
+
 
 class SchedulerError(RuntimeError):
     """Admission or evidence could not be established safely."""
@@ -18,7 +20,7 @@ class SchedulerError(RuntimeError):
 def require_settled_cache(directory: Path) -> None:
     """Hold legacy ledgers with a pending external retirement transaction."""
     try:
-        (directory / "cache-retirement-active.json").lstat()
+        (directory / CACHE_INTENT).lstat()
     except FileNotFoundError:
         return
     raise SchedulerError("unresolved cache retirement requires reconciliation")
