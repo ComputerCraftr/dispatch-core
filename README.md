@@ -1,34 +1,64 @@
 # Dispatch core
 
-Private extraction candidate. The name is provisional. There is no public install target.
+A local Python package for handing bounded work to trusted callbacks and
+delivering authenticated results. It includes a worker, a client, a receiver
+and a recoverable notification journal. The package name is provisional.
 
-This first slice provides an SQLite delivery journal, bounded mutual-TLS frames and
-a launchd template. It does not start services, execute commands or authorize work.
-A local handler verifies each opaque packet, commits its effect durably and returns
-a 32-byte acknowledgement. Peers are configured by certificate fingerprint.
-Notification identity binds the task, generation and evidence digest. An ambiguous
-send must be reconciled against consumer evidence before another dispatch.
+## Run the controls
 
-Run `python3 -I -B -m unittest discover -s tests` after installing this package,
-or `python3 -B -m unittest discover -s tests` from this checkout.
+Use Python 3.12 or newer on POSIX with OpenSSL on PATH. From this directory,
+run `python3 -B -m unittest discover -s tests`. The round-trip test creates
+temporary certificates and a loopback listener. It needs no external service.
 
-## Migration boundary
+## Worker and sender
 
-The source is BSD-3-Clause code extracted from ComputerCraftr/verified-tooling
-at da7923f9d58fb6a3d7f59fe4dd5491c8f42b3987. The initial modules derive from
-ci_plan/notifications.py, receipt_service.py and receipt_launchd.py. The original
-license is retained. No credentials, endpoints or private state belong here.
+1. Create a private, owner-only directory on a local filesystem. Construct
+   `Worker(root, callbacks)` with an explicit local allowlist. Call
+   `enqueue(task, name, payload)` with an opaque ID and immutable bytes.
+   Submitting the same ID with different bytes fails.
+2. Drive `start_once()` from the local supervisor. Several processes can
+   contend for a single physical slot per journal. A callback must bound
+   its work, maintain its heartbeat and retire all children before it returns.
+   A failed or uncertain execution holds the slot. Explicit retry requires
+   proof that the previous process and its descendants have retired.
+3. Read `result(task)`. The qualified state means the registered callback
+   returned its response. The application must verify the response itself.
+   Supply a sealed packet to `outbox.stage` and a per-attempt ID derived from
+   the immutable request and claim. Call `outbox.push` with the application
+   ACK verifier and a sender using `transport.transmit`. Retransmit the same
+   bytes after a lost ACK. Never recompute a task to recover delivery.
+4. A matching ACK leaves a compact digest record. Retire the sender directory
+   only when replay protection for that batch is no longer required.
 
-* Keep the existing work table and WAL journal. Producers commit a qualified
-  task and its notification in the same transaction. A single consumer can
-  claim each attempt. Unrelated tasks remain independently claimable.
-* Move claim leases and the sender spool next, preserving existing packet
-  identity through an injected codec. Keep a single process lifecycle owner.
-  Require concurrent claimant, lost ACK, process death, FIFO and restart
-  controls before changing a live service.
-* Keep eligibility, source and execution validation, release rules and agent
-  authorization in consumers. No broker callback may run instructions supplied
-  by a packet. Native supervisors select a fixed local driver and private config.
-* Before deployment, verify a clean install from an immutable pin and replay
-  against a disposable journal. The staging package has no independent worker,
-  runit installation, remote listener or automatic agent wake enabled.
+## Receiver and notification
+
+Use a mutually authenticated TLS context, a pre-bound private listening
+socket and exact peer certificate fingerprints. Each peer maps to a bounded
+list of trusted handlers. A handler verifies the packet and generation,
+commits the effect idempotently and returns a 32-byte ACK. No packet may
+select a command or configure the receiver. See [the round trip](tests/test_roundtrip.py).
+
+Use the SQLite work table defined by the worker. Call `notifications.create`
+in the result transaction and enumerate events again on restart. Serialize
+state changes with BEGIN IMMEDIATE. Persist an attempt before sending a
+notification. Only an authenticated acknowledgement from the intended
+consumer is sufficient to record consumption. A definite refusal may be
+deferred. Reconcile ambiguous results before resending.
+
+## Supervision
+
+The launchd and runit templates select a fixed local driver and config.
+The package installs neither automatically. On macOS use the user's GUI
+domain and stop with `launchctl bootout gui/<uid> <plist>`. For runit,
+install the generated executable as the private service's run file,
+set its working directory permissions to owner-only and use `sv down`
+before retirement. Configure certificate rotation and secrets outside
+the source tree. Keep the journal when restarting.
+
+## Provenance
+
+BSD-3-Clause. The initial notification, transport and launchd modules derive
+from ComputerCraftr/verified-tooling at da7923f9d58fb6a3d7f59fe4dd5491c8f42b3987.
+The worker and sender adapt the paired private POSIX deployment to opaque
+tasks. Source selection, execution validation, policy, process management
+and agent authorization belong in consuming adapters.
