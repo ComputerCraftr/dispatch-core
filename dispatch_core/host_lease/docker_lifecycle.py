@@ -42,6 +42,39 @@ class ContainerIdentity:
             raise ValueError("invalid Docker label value")
 
 
+def _inspect(
+    identity: ContainerIdentity, data: str
+) -> Literal["active", "terminal", "unknown"]:
+    raw: object = json.loads(data)
+    if not isinstance(raw, list):
+        return "unknown"
+    objects = cast(list[object], raw)
+    if len(objects) != 1 or not isinstance(objects[0], dict):
+        return "unknown"
+    obj = cast(dict[str, object], objects[0])
+    raw_config, raw_state = obj.get("Config"), obj.get("State")
+    if not isinstance(raw_config, dict) or not isinstance(raw_state, dict):
+        return "unknown"
+    config = cast(dict[str, object], raw_config)
+    state = cast(dict[str, object], raw_state)
+    raw_labels = config.get("Labels")
+    if not isinstance(raw_labels, dict):
+        return "unknown"
+    labels = cast(dict[str, object], raw_labels)
+    if (
+        obj.get("Id") != identity.container_id
+        or labels.get(identity.label_key) != identity.label_value
+        or type(state.get("Running")) is not bool
+        or not isinstance(state.get("Status"), str)
+    ):
+        return "unknown"
+    return (
+        "terminal"
+        if not state["Running"] and state["Status"] in {"exited", "dead"}
+        else "active"
+    )
+
+
 def observe(
     identity: ContainerIdentity, *, timeout: float = 5
 ) -> Literal["active", "terminal", "absent", "unknown"]:
@@ -70,34 +103,11 @@ def observe(
         if listing == []:
             result: Literal["active", "terminal", "absent", "unknown"] = "absent"
         elif listing == [identity.container_id]:
-            raw: object = json.loads(run("container", "inspect", identity.container_id))
-            if not isinstance(raw, list):
-                return "unknown"
-            objects = cast(list[object], raw)
-            if len(objects) != 1 or not isinstance(objects[0], dict):
-                return "unknown"
-            obj = cast(dict[str, object], objects[0])
-            raw_config, raw_state = obj.get("Config"), obj.get("State")
-            if not isinstance(raw_config, dict) or not isinstance(raw_state, dict):
-                return "unknown"
-            config = cast(dict[str, object], raw_config)
-            state = cast(dict[str, object], raw_state)
-            raw_labels = config.get("Labels")
-            if not isinstance(raw_labels, dict):
-                return "unknown"
-            labels = cast(dict[str, object], raw_labels)
-            if (
-                obj.get("Id") != identity.container_id
-                or labels.get(identity.label_key) != identity.label_value
-                or type(state.get("Running")) is not bool
-                or not isinstance(state.get("Status"), str)
-            ):
-                return "unknown"
-            result = (
-                "terminal"
-                if not state["Running"] and state["Status"] in {"exited", "dead"}
-                else "active"
+            result = _inspect(
+                identity, run("container", "inspect", identity.container_id)
             )
+            if result == "unknown":
+                return "unknown"
         else:
             return "unknown"
         if result == "terminal":

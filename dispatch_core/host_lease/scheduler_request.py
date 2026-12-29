@@ -15,31 +15,7 @@ _REQUEST_SCHEMA = "dispatch-scheduler-request-v1"
 _FAIR_REQUEST_SCHEMA = "dispatch-scheduler-request-v2"
 
 
-def validate(
-    value: object,
-    resources: Callable[[object], list[str]],
-) -> tuple[
-    Path,
-    dict[str, object],
-    dict[str, object],
-    list[str],
-    dict[str, object] | None,
-    str | None,
-]:
-    keys = {"schema", "runtime_root", "limits", "request", "command"}
-    if has_key(value, "docker"):
-        keys.add("docker")
-    if has_key(value, "retire_scratch"):
-        keys.add("retire_scratch")
-    if has_key(value, "shard"):
-        keys.add("shard")
-    if has_key(value, "resume_token"):
-        keys.add("resume_token")
-    if has_key(value, "requeue_seconds"):
-        keys.add("requeue_seconds")
-    if has_key(value, "legacy_lock"):
-        keys.add("legacy_lock")
-    payload = object_fields(value, keys)
+def _fair(payload: dict[str, object]) -> tuple[str | None, float, object, object]:
     if payload["schema"] == _FAIR_REQUEST_SCHEMA:
         if "shard" not in payload:
             raise ValueError("fair scheduler request requires a shard")
@@ -71,9 +47,12 @@ def validate(
         fair_id = None
     else:
         raise ValueError("unknown or malformed scheduler request schema")
-    root = payload["runtime_root"]
-    if not isinstance(root, str) or not Path(root).is_absolute():
-        raise ValueError("runtime_root must be absolute")
+    return fair_id, requeue_window, token_value, legacy
+
+
+def _resources(
+    payload: dict[str, object], resources: Callable[[object], list[str]]
+) -> tuple[dict[str, object], dict[str, object]]:
     limits = object_fields(
         payload["limits"],
         {
@@ -110,16 +89,10 @@ def validate(
     duration(request["wait_seconds"], maximum=3600)
     duration(request["timeout_seconds"], maximum=86400)
     request["resources"] = resources(request["resources"])
-    command = payload["command"]
-    if not isinstance(command, list):
-        raise ValueError("invalid command")
-    args = cast(list[object], command)
-    if (
-        not args
-        or len(args) > 256
-        or any(not isinstance(arg, str) or not arg or "\0" in arg for arg in args)
-    ):
-        raise ValueError("invalid command")
+    return limits, request
+
+
+def _docker(payload: dict[str, object], args: list[object]) -> dict[str, object] | None:
     docker: dict[str, object] | None = None
     if "docker" in payload:
         docker = object_fields(payload["docker"], {"context", "engine_id"})
@@ -133,6 +106,50 @@ def validate(
             assert isinstance(arg, str)
             if arg.startswith(("-l", "--label", "--cidfile")):
                 raise ValueError("Docker label and CID are scheduler-owned")
+    return docker
+
+
+def validate(
+    value: object,
+    resources: Callable[[object], list[str]],
+) -> tuple[
+    Path,
+    dict[str, object],
+    dict[str, object],
+    list[str],
+    dict[str, object] | None,
+    str | None,
+]:
+    keys = {"schema", "runtime_root", "limits", "request", "command"}
+    if has_key(value, "docker"):
+        keys.add("docker")
+    if has_key(value, "retire_scratch"):
+        keys.add("retire_scratch")
+    if has_key(value, "shard"):
+        keys.add("shard")
+    if has_key(value, "resume_token"):
+        keys.add("resume_token")
+    if has_key(value, "requeue_seconds"):
+        keys.add("requeue_seconds")
+    if has_key(value, "legacy_lock"):
+        keys.add("legacy_lock")
+    payload = object_fields(value, keys)
+    fair_id, requeue_window, token_value, legacy = _fair(payload)
+    root = payload["runtime_root"]
+    if not isinstance(root, str) or not Path(root).is_absolute():
+        raise ValueError("runtime_root must be absolute")
+    limits, request = _resources(payload, resources)
+    command = payload["command"]
+    if not isinstance(command, list):
+        raise ValueError("invalid command")
+    args = cast(list[object], command)
+    if (
+        not args
+        or len(args) > 256
+        or any(not isinstance(arg, str) or not arg or "\0" in arg for arg in args)
+    ):
+        raise ValueError("invalid command")
+    docker = _docker(payload, args)
     retire_scratch = payload.get("retire_scratch", False)
     if type(retire_scratch) is not bool:
         raise ValueError("retire_scratch must be boolean")
