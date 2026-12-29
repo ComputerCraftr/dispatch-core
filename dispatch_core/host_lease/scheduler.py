@@ -233,6 +233,156 @@ def _read_state(
     return state
 
 
+def _recover_receipt(
+    directory: Path,
+    entry: dict[str, object],
+    receipt: Path,
+    phase: object,
+    scratch_value: str,
+) -> bool:
+    """Validate or publish a recovery receipt; retain unconfirmed completions."""
+    if receipt.is_file():
+        raw: object = json.loads(receipt.read_bytes())
+        if not isinstance(raw, dict):
+            raise SchedulerError("completion receipt mismatch")
+        receipt_data = cast(dict[str, object], raw)
+        status = receipt_data.get("status")
+        code = receipt_data.get("exit_code")
+        if (
+            receipt_data.get("job_id") != entry["job_id"]
+            or receipt_data.get("generation") != entry["generation"]
+            or receipt_data.get("schema") != _RECEIPT_SCHEMA
+            or receipt_data.get("scratch") != entry["scratch"]
+            or status
+            not in {
+                "passed",
+                "failed",
+                "timeout",
+                "interrupted",
+                "error",
+                "unverified",
+                "abandoned",
+                "requeue",
+            }
+            or (code is not None and type(code) is not int)
+            or (status == "passed" and (type(code) is not int or code != 0))
+            or (status == "failed" and (type(code) is not int or code == 0))
+            or (
+                status in {"timeout", "error", "unverified", "abandoned", "requeue"}
+                and code is not None
+            )
+            or (status == "interrupted" and (type(code) is not int or code < 128))
+        ):
+            raise SchedulerError("completion receipt mismatch")
+        if status == "requeue":
+            if phase != "waiting" or scratch_value:
+                raise SchedulerError("requeue receipt does not match waiting state")
+            _atomic(
+                directory / f"receipt-{entry['job_id']}-abandoned.json",
+                _receipt(entry, "abandoned", None),
+            )
+    elif phase == "completed":
+        return False
+    else:
+        _atomic(receipt, _receipt(entry, "abandoned", None))
+    return True
+
+
+def _recover_abandoned(
+    directory: Path, entry: dict[str, object], phase: object, docker_result: str | None
+) -> bool:
+    """Recover only safely owned scratch and authenticated completed receipts."""
+    scratch_value = cast(str, entry["scratch"])
+    scratch = Path(scratch_value) if scratch_value else None
+    group_safe = (entry["group"] is not None and _group_absent(entry)) or (
+        entry["group"] is None and phase in {"waiting", "reserved"}
+    )
+    if scratch is not None:
+        if (
+            scratch.parent == directory
+            and not group_safe
+            and scratch_retirement.pending(scratch)
+        ):
+            return False
+        if (
+            scratch.parent == directory
+            and group_safe
+            and scratch_retirement.resume(scratch, entry)
+        ):
+            return True
+        if scratch.parent != directory or scratch.is_symlink() or not scratch.is_dir():
+            raise SchedulerError("unsafe abandoned scratch")
+        receipt = scratch / "receipt.json"
+    else:
+        if phase not in {"waiting", "reserved"}:
+            raise SchedulerError("missing active scratch")
+        receipt = directory / f"receipt-{entry['job_id']}.json"
+    if receipt.is_symlink():
+        raise SchedulerError("unsafe completion receipt")
+    if not _recover_receipt(directory, entry, receipt, phase, scratch_value):
+        return False
+    if docker_result is not None:
+        recorded: object = json.loads(receipt.read_bytes())
+        if not isinstance(recorded, dict):
+            raise SchedulerError("invalid Docker recovery receipt")
+        durable = cast(dict[str, object], recorded)
+        durable["docker"] = entry["docker"]
+        durable["docker_observation"] = docker_result
+        _atomic(receipt, durable)
+    if scratch is not None and group_safe:
+        scratch_retirement.recover(scratch, entry, _atomic)
+
+    return True
+
+
+def _recover_container(
+    entry: dict[str, object], already_probed: bool
+) -> tuple[str, str | None]:
+    """Bound recovery to one engine observation and retain uncertain ownership."""
+    phase = entry["phase"]
+    if "docker" not in entry or phase not in {
+        "launching",
+        "running",
+        "uncertain",
+        "completed",
+    }:
+        return "none", None
+    docker = _object(entry["docker"], {"context", "engine_id", "cid", "label"})
+    if not all(
+        isinstance(docker[k], str) for k in ("context", "engine_id", "label", "cid")
+    ):
+        return "keep", None
+    if already_probed:
+        return "defer", None
+    try:
+        identity = ContainerIdentity(
+            cast(str, docker["context"]),
+            cast(str, docker["engine_id"]),
+            cast(str, docker["cid"]),
+            "dispatch.scheduler",
+            cast(str, docker["label"]),
+        )
+        observed = observe(identity, timeout=1)
+    except (OSError, ValueError):
+        return "pending", None
+    return (
+        ("ready", observed) if observed in {"terminal", "absent"} else ("pending", None)
+    )
+
+
+def _recovery_owner(entry: dict[str, object], starts: dict[int, str]) -> str:
+    if entry["phase"] == "bridge-uncertain":
+        return "keep"
+    if entry["phase"] == "requeue":
+        record = _object(entry.get("resume"), {"token_hash", "boot", "expires"})
+        return (
+            "keep"
+            if requeue_alive(record, now=time.monotonic(), boot=boot_identity())
+            else "drop"
+        )
+    return "process" if _owner_state(entry, starts) == "dead" else "keep"
+
+
 def _recover(directory: Path, state: dict[str, object]) -> list[dict[str, object]]:
     result: list[dict[str, object]] = []
     deferred: list[dict[str, object]] = []
@@ -244,16 +394,11 @@ def _recover(directory: Path, state: dict[str, object]) -> list[dict[str, object
     except (OSError, SchedulerError, subprocess.SubprocessError):
         starts = {}
     for entry in entries:
-        if entry["phase"] == "bridge-uncertain":
+        owner = _recovery_owner(entry, starts)
+        if owner == "keep":
             result.append(entry)
             continue
-        if entry["phase"] == "requeue":
-            record = _object(entry.get("resume"), {"token_hash", "boot", "expires"})
-            if requeue_alive(record, now=time.monotonic(), boot=boot_identity()):
-                result.append(entry)
-            continue
-        if _owner_state(entry, starts) != "dead":
-            result.append(entry)
+        if owner == "drop":
             continue
         phase = entry["phase"]
         docker_result: str | None = None
@@ -263,126 +408,20 @@ def _recover(directory: Path, state: dict[str, object]) -> list[dict[str, object
         ):
             result.append(entry)
             continue
-        if "docker" in entry and phase in {
-            "launching",
-            "running",
-            "uncertain",
-            "completed",
-        }:
-            docker = _object(entry["docker"], {"context", "engine_id", "cid", "label"})
-            cid = docker["cid"]
-            if not all(
-                isinstance(docker[k], str)
-                for k in ("context", "engine_id", "label", "cid")
-            ):
-                result.append(entry)
-                continue
-            if docker_probed:
-                deferred.append(entry)
-                continue
-            docker_probed = True
-            try:
-                identity = ContainerIdentity(
-                    cast(str, docker["context"]),
-                    cast(str, docker["engine_id"]),
-                    cast(str, cid),
-                    "dispatch.scheduler",
-                    cast(str, docker["label"]),
-                )
-                docker_result = observe(identity, timeout=1)
-                if docker_result not in {"terminal", "absent"}:
-                    probed_pending = entry
-                    continue
-            except (OSError, ValueError):
-                probed_pending = entry
-                continue
-        scratch_value = cast(str, entry["scratch"])
-        scratch = Path(scratch_value) if scratch_value else None
-        group_safe = (entry["group"] is not None and _group_absent(entry)) or (
-            entry["group"] is None and phase in {"waiting", "reserved"}
-        )
-        if scratch is not None:
-            if (
-                scratch.parent == directory
-                and not group_safe
-                and scratch_retirement.pending(scratch)
-            ):
-                result.append(entry)
-                continue
-            if (
-                scratch.parent == directory
-                and group_safe
-                and scratch_retirement.resume(scratch, entry)
-            ):
-                continue
-            if (
-                scratch.parent != directory
-                or scratch.is_symlink()
-                or not scratch.is_dir()
-            ):
-                raise SchedulerError("unsafe abandoned scratch")
-            receipt = scratch / "receipt.json"
-        else:
-            if phase not in {"waiting", "reserved"}:
-                raise SchedulerError("missing active scratch")
-            receipt = directory / f"receipt-{entry['job_id']}.json"
-        if receipt.is_symlink():
-            raise SchedulerError("unsafe completion receipt")
-        if receipt.is_file():
-            raw: object = json.loads(receipt.read_bytes())
-            if not isinstance(raw, dict):
-                raise SchedulerError("completion receipt mismatch")
-            receipt_data = cast(dict[str, object], raw)
-            status = receipt_data.get("status")
-            code = receipt_data.get("exit_code")
-            if (
-                receipt_data.get("job_id") != entry["job_id"]
-                or receipt_data.get("generation") != entry["generation"]
-                or receipt_data.get("schema") != _RECEIPT_SCHEMA
-                or receipt_data.get("scratch") != entry["scratch"]
-                or status
-                not in {
-                    "passed",
-                    "failed",
-                    "timeout",
-                    "interrupted",
-                    "error",
-                    "unverified",
-                    "abandoned",
-                    "requeue",
-                }
-                or (code is not None and type(code) is not int)
-                or (status == "passed" and (type(code) is not int or code != 0))
-                or (status == "failed" and (type(code) is not int or code == 0))
-                or (
-                    status in {"timeout", "error", "unverified", "abandoned", "requeue"}
-                    and code is not None
-                )
-                or (status == "interrupted" and (type(code) is not int or code < 128))
-            ):
-                raise SchedulerError("completion receipt mismatch")
-            if status == "requeue":
-                if phase != "waiting" or scratch_value:
-                    raise SchedulerError("requeue receipt does not match waiting state")
-                _atomic(
-                    directory / f"receipt-{entry['job_id']}-abandoned.json",
-                    _receipt(entry, "abandoned", None),
-                )
-        elif phase == "completed":
+        action, docker_result = _recover_container(entry, docker_probed)
+        if action == "keep":
             result.append(entry)
             continue
-        else:
-            _atomic(receipt, _receipt(entry, "abandoned", None))
-        if docker_result is not None:
-            recorded: object = json.loads(receipt.read_bytes())
-            if not isinstance(recorded, dict):
-                raise SchedulerError("invalid Docker recovery receipt")
-            durable = cast(dict[str, object], recorded)
-            durable["docker"] = entry["docker"]
-            durable["docker_observation"] = docker_result
-            _atomic(receipt, durable)
-        if scratch is not None and group_safe:
-            scratch_retirement.recover(scratch, entry, _atomic)
+        if action == "defer":
+            deferred.append(entry)
+            continue
+        if action in {"ready", "pending"}:
+            docker_probed = True
+        if action == "pending":
+            probed_pending = entry
+            continue
+        if not _recover_abandoned(directory, entry, phase, docker_result):
+            result.append(entry)
     result.extend(deferred)
     if probed_pending is not None:
         result.append(probed_pending)
