@@ -152,6 +152,9 @@ class DockerSchedulerTests(unittest.TestCase):
             if status == "timeout" and observation in {"active", "terminal"}:
                 stop.assert_called_once()
                 self.assertEqual(stop.call_args.args[0].container_id, "c" * 64)
+                self.assertEqual(
+                    stop.call_args.kwargs, {"expected_label_key": "dispatch.scheduler"}
+                )
                 if observation == "terminal":
                     self.assertEqual(receipt["status"], "timeout")
                     self.assertEqual(receipt["docker_observation"], "terminal")

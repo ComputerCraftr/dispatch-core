@@ -59,11 +59,16 @@ from pathlib import Path
 from typing import Protocol, cast
 from uuid import uuid4
 
+from verified_tooling.process.container_lifecycle import (
+    ContainerIdentity,
+    observe,
+    stop_owned,
+)
+
 from . import legacy_bridge, scratch_retirement
 from .capacity import available as _available
 from .commands import groups as _groups
 from .commands import process
-from .docker_lifecycle import ContainerIdentity, observe, stop_owned
 from .executor import target_headroom
 from .platforms import supported
 from .profile import expand
@@ -617,7 +622,7 @@ def _supervise_request(
         return result
     retired = check_docker()
     if status in {"timeout", "interrupted"} and active_container is not None:
-        stop_owned(active_container)
+        stop_owned(active_container, expected_label_key="dispatch.scheduler")
         # Re-authenticate even when stop lost its reply or the run exited concurrently.
         retired = check_docker()
     if not retired:

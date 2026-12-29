@@ -7,7 +7,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
-from .docker_lifecycle import ContainerIdentity
+from verified_tooling.process.container_lifecycle import ContainerIdentity
+
 from .scheduler_values import duration, has_key, integer, object_fields
 from .shard import shard_id
 
