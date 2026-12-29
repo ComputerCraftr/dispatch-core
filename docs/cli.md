@@ -266,6 +266,33 @@ updates the active kind before replying. Resume submissions after the
 worker has installed its matching binding and resumed discovery.
 Keep the old service and policy available for rollback until then.
 
+### Migrate an existing source audit
+
+An operator may migrate a legacy source-connectivity target after a
+versioned lane has registered the same installation. The existing receiver
+renewal entry points to a private authority with the saved legacy kind as
+`previous`, a versioned local producer template as `producer`, and the
+original kind path as `active`. Its `dispatch-legacy-source-migration-v1`
+policy pins the peer, release, package, original binding and producer digest,
+registered lane and revision, and first contract with the same origin,
+anchor, limits and audited source command. The verifier derives priority,
+exclusive resources and executor identity from the authenticated original
+target and the registered installation. A mismatch requires operator review.
+
+Stop admissions, workers and the poller after draining the lane. In the
+private intake configuration, map the lane to its original binding in
+`legacy_migrate_lanes` and to the already registered installation lane in
+`legacy_registration_lanes`. Set `legacy_contract_dir` to an existing private
+directory owned by the worker. Run the installed module once.
+
+```sh
+"$PYTHON" -IB -m dispatch_core.poller --config "$CONNECTION" --migrate-lane "$LANE"
+```
+
+The command acquires the poller lock and refuses pending offers. Check both
+active bindings before resuming admission. A source audit verifies published
+Git history and does not run project tests.
+
 ## Return a source bundle for review
 
 The receiver accepts review bundles only from its pinned peer. Each
