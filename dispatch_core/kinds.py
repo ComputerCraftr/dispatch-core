@@ -8,7 +8,7 @@ import os
 import time
 from pathlib import Path
 
-from . import approval, outbox, routing, setup
+from . import approval, outbox, routing, setup, workloads
 from .fields import arguments, fields, pairs
 
 
@@ -17,19 +17,7 @@ def submit(config: Path, lane: str) -> str:
     routing.lanes([lane])
     template = config.parent / "kinds" / (lane + ".json")
     raw = setup.private_json(template)
-    policy = fields(
-        raw,
-        {
-            "schema",
-            "lane",
-            "project",
-            "binding",
-            "caps",
-            "source_argv",
-            "executable_sha256",
-        },
-    )
-    approval.require(policy["schema"] == "dispatch-kind-v1" and policy["lane"] == lane)
+    policy = workloads.resolve(lane, raw, producer=True)
     caps = fields(policy["caps"], {"cpu", "memory", "disk", "timeout"})
     argv = list(arguments(policy["source_argv"]))
     digest = policy["executable_sha256"]
@@ -66,6 +54,7 @@ def submit(config: Path, lane: str) -> str:
         kind_sha256=approval.sha(routing.encode(raw)),
     )
     approval.require(setup.private_json(template) == raw)
+    approval.require(workloads.resolve(lane, raw, producer=True) == policy)
     packet = routing.encode(record)
     destination = outbox.stage(config.parent / "approved", task, packet)
     return approval.approved(

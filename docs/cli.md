@@ -147,17 +147,37 @@ An operator can provision one private `kinds/<lane>.json` next to
 `headless.json` for a versioned lane already approved in the receiver.
 Run `dispatch --config /absolute/path/headless.json route --kind audit-v1`.
 Only the lane name is accepted. The producer supplies no command, path, cap
-or revision. Use these exact fields in the operator file.
+or revision.
 
-| Field | Meaning |
+The submitting operator maintains one versioned JSON contract in private
+source control. Provision identical bytes and its independently approved
+SHA-256 on both hosts before enabling the lane. Use UTF-8 JSON with sorted
+keys, ASCII escapes, compact separators and no trailing newline. The
+`dispatch_core.workloads.fingerprint` function computes this digest.
+
+| Contract field | Meaning |
 | --- | --- |
-| schema | `dispatch-kind-v1` |
-| lane | Same identifier as the file stem |
-| project | Canonical absolute owner checkout |
-| binding | Worker target digest including its fixed argv and validator |
-| caps | Exact integer cpu, memory, disk and timeout values matching the worker |
-| source_argv | Fixed local argument list starting with an absolute executable |
-| executable_sha256 | SHA-256 of that executable |
+| schema, lane, revision | `dispatch-workload-v1`, lane identifier and positive revision number |
+| capability | Versioned adapter identifier, for example `connectivity-v1` |
+| inputs | Named data shared by the source check, action and validator, such as an origin and history floor |
+| caps | Exact integer cpu, memory and disk charges and timeout in seconds |
+| priority, exclusive | Worker priority and exclusive resource names |
+| producer | Fingerprint of the local template object with the sole key `source_argv` |
+| executor | Fingerprint of the local template object with keys `argv` and `validator` |
+
+The private producer file and worker target each specify `contract` (absolute
+manifest path), `contract_sha256`, `capability`, `project` (absolute working
+directory), `runtime` (absolute executable), `executable_sha256` and the
+respective template fields above. Each argv list starts with `{runtime}`
+and includes `{project}` and each named input exactly once as separate
+tokens, e.g. `{origin}`. The validator also requires `{output}`. No shell
+expansion occurs. Keep credentials outside the manifest and argument lists.
+
+Discovery advertises the verified contract digest as the target binding
+and checks the exact resource limits separately. A different adapter or
+revision cannot claim that work. Drain outstanding offers before changing
+the contract. Replace the old producer file and worker target together,
+retaining the previous private configuration for rollback.
 
 The operator's source tool must reject dirty or unauthorized revisions.
 With `current` appended it emits a JSON object containing source, tree, pin

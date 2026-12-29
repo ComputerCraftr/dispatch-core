@@ -24,7 +24,7 @@ from typing import Any, cast
 from verified_tooling.process import linux_reaper
 from verified_tooling.process.process_group import GroupInterrupted, run_group
 
-from . import database, lifecycle, scratch
+from . import database, lifecycle, scratch, workloads
 from .fields import arguments, fields, pairs, strings
 from .worker import MAX_OUTPUT, Budget, Claim, Resources, RetiredFailure, Worker
 
@@ -116,6 +116,13 @@ def _target(value: object) -> dict[str, Any]:
         "priority": priority,
         "resources": charge,
     }
+
+
+def _resolved(name: str, raw: Any) -> tuple[dict[str, Any], str]:
+    if "contract" in raw:
+        policy = workloads.resolve(name, raw, producer=False)
+        return _target(policy), raw["contract_sha256"]
+    return _target(raw), _binding(name, raw)
 
 
 def _binding(target: str, value: object) -> str:
@@ -373,8 +380,8 @@ def worker_journal(path: Path) -> Path:
     """Validate every configured target without starting a worker or creating state."""
     value = _read_config(path)
     _budget(value["budget"])
-    for policy in value["targets"].values():
-        _target(policy)
+    for name, policy in value["targets"].items():
+        _resolved(name, policy)
     return _path(value["root"]) / "dispatch.sqlite"
 
 
@@ -390,8 +397,7 @@ def _configured(
     for name, raw in config["targets"].items():
         if not isinstance(name, str) or not name or len(name) > 128:
             raise ValueError("invalid target name")
-        policy = _target(raw)
-        binding = _binding(name, raw)
+        policy, binding = _resolved(name, raw)
         targets[name] = (policy, binding)
         callbacks[binding] = _callback(
             policy, root, binding.encode(), lease_check, lease_commit_check
@@ -448,8 +454,7 @@ def target_binding(config_path: Path, target: str) -> str:
     if target not in config["targets"]:
         raise ValueError("unknown target")
     raw = config["targets"][target]
-    _target(raw)
-    return _binding(target, raw)
+    return _resolved(target, raw)[1]
 
 
 def enqueue_bound(
@@ -482,7 +487,7 @@ def routed_caps(config_path: Path, target: str) -> tuple[int, int, int, int]:
     config = _read_config(config_path)
     if target not in config["targets"]:
         raise ValueError("unknown target")
-    policy = _target(config["targets"][target])
+    policy, _ = _resolved(target, config["targets"][target])
     resource: Resources = policy["resources"]
     return resource.cpu, resource.memory, resource.disk, policy["timeout"]
 

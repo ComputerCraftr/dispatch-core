@@ -13,7 +13,16 @@ from unittest.mock import patch
 
 from lease_fixture import monitored_worker
 
-from dispatch_core import approval, cli, database, kinds, notifications, routing, setup
+from dispatch_core import (
+    approval,
+    cli,
+    database,
+    kinds,
+    notifications,
+    routing,
+    setup,
+    workloads,
+)
 from dispatch_core.worker import RetiredFailure
 
 
@@ -295,21 +304,86 @@ class Routes(unittest.TestCase):
         exe = self.root / "probe.py"
         exe.write_text(
             "#!/usr/bin/python3\nimport json,sys,pathlib\n"
-            "s=pathlib.Path(__file__).with_name('source').read_text() if sys.argv[1]=='current' else sys.argv[2]\n"
+            "s=pathlib.Path(__file__).with_name('source').read_text() if sys.argv[3]=='current' else sys.argv[4]\n"
             "print(json.dumps(dict(source=s,tree='b'*40,pin='c'*40,bundle='d'*64)))\n"
         )
         exe.chmod(0o700)
-        policy = dict(
-            schema="dispatch-kind-v1",
+        producer = {"source_argv": ["{runtime}", "{project}", "{floor}"]}
+        self.executor = {
+            "argv": ["{runtime}", "{project}", "{floor}", "audit"],
+            "validator": ["{runtime}", "{project}", "{floor}", "verify", "{output}"],
+        }
+        contract = dict(
+            schema="dispatch-workload-v1",
             lane=lane,
-            binding="e" * 64,
-            project=str(self.root),
+            revision=1,
+            capability="audit-v1",
+            inputs={"floor": "baseline"},
+            priority=2,
+            exclusive=[],
+            producer=workloads.fingerprint(producer),
+            executor=workloads.fingerprint(self.executor),
             caps=dict(cpu=1, memory=1024, disk=4096, timeout=self.timeout),
-            source_argv=[str(exe)],
+        )
+        manifest = self.root / "authority.json"
+        setup.publish_file(manifest, routing.encode(contract), 0o600)
+        self.contract_digest = workloads.fingerprint(contract)
+        policy = dict(
+            contract=str(manifest),
+            contract_sha256=self.contract_digest,
+            capability="audit-v1",
+            project=str(self.root),
+            runtime=str(exe),
             executable_sha256=routing.digest(exe.read_bytes()),
+            **producer,
         )
         setup.publish_file(path, routing.encode(policy), 0o600)
         return path
+
+    def test_installed_capability_must_match_the_producer_contract(self) -> None:
+        path = self.install_kind()
+        local = setup.private_json(path)
+        del local["source_argv"]
+        target = local | self.executor
+        lane = self.lanes[0]
+        worker = self.root / "worker.json"
+        config = dict(
+            schema="dispatch-config-v1",
+            root=str(self.root),
+            budget=dict(max_jobs=1, cpu=1, memory=1024, disk=4096),
+            targets={lane: target},
+        )
+        setup.publish_file(worker, routing.encode(config), 0o600)
+        self.bindings[lane] = cli.target_binding(worker, lane)
+        self.assertEqual(cli.routed_caps(worker, lane), (1, 1024, 4096, self.timeout))
+        (self.root / "source").write_text("1" * 40)
+        task = kinds.submit(self.config, lane)
+        self.assertEqual(routing.parse_offer(self.request(lane)).task, task)
+        for override in [
+            {"capability": "other-v1"},
+            {"contract_sha256": "f" * 64},
+            {"argv": ["{runtime}", "{project}", "{floor}", "other"]},
+            {"validator": ["{runtime}", "{project}", "{floor}", "{output}"]},
+            {"timeout": 20},
+            {"executable_sha256": "0" * 64},
+        ]:
+            bad = config | {"targets": {lane: target | override}}
+            setup.publish_file(worker, routing.encode(bad), 0o600)
+            with self.assertRaises(ValueError):
+                cli.target_binding(worker, lane)
+        setup.publish_file(worker, routing.encode(config), 0o600)
+        manifest = self.root / "authority.json"
+        original = setup.private_json(manifest)
+        for change in [
+            {"revision": 2},
+            {"inputs": {"floor": "other"}},
+            {"caps": {"cpu": 8}},
+        ]:
+            setup.publish_file(manifest, routing.encode(original | change), 0o600)
+            with self.assertRaises(ValueError):
+                cli.configured_worker(worker)
+            with self.assertRaises(ValueError):
+                kinds.submit(self.config, lane)
 
     def test_kind_across_source_changes_with_exact_capacity_and_command(self) -> None:
         kind = self.install_kind()
@@ -321,7 +395,7 @@ class Routes(unittest.TestCase):
         self.assertNotEqual(tasks[0], tasks[1])
         self.bindings[lane] = "9" * 64
         self.assertFalse(self.request(lane))
-        self.bindings[lane] = "e" * 64
+        self.bindings[lane] = self.contract_digest
         self.timeout += 1
         self.assertFalse(self.request(lane))
         self.timeout -= 1
