@@ -462,7 +462,7 @@ class LegacyMigrationTests(unittest.TestCase):
                     subprocess.check_output(
                         [
                             str(python),
-                            "-I",
+                            "-IB",
                             "-c",
                             "import sysconfig; print(sysconfig.get_path('purelib'))",
                         ],
@@ -471,16 +471,21 @@ class LegacyMigrationTests(unittest.TestCase):
                 )
                 source = Path(__file__).resolve().parents[1]
                 for package in ("dispatch_core", "verified_tooling"):
-                    shutil.copytree(
-                        source / package,
-                        site / package,
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git"),
+                    files = (
+                        subprocess.check_output(
+                            ["git", "ls-files", "-z", "--", "*.py"],
+                            cwd=source / package,
+                            timeout=10,
+                        )
+                        .decode()
+                        .split("\0")
                     )
-                tests = site / "tests"
-                tests.mkdir()
-                (tests / "__init__.py").write_text("")
+                    for name in files[:-1]:
+                        staged_module = site / package / name
+                        staged_module.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(source / package / name, staged_module)
                 for name in ("test_legacy_migration.py", "test_roundtrip.py"):
-                    shutil.copyfile(source / "tests" / name, tests / name)
+                    shutil.copyfile(source / "tests" / name, site / name)
                 env = {
                     "PATH": os.environ["PATH"],
                     "HOME": str(root),
@@ -492,7 +497,7 @@ class LegacyMigrationTests(unittest.TestCase):
                         "-IB",
                         "-m",
                         "unittest",
-                        "tests.test_legacy_migration.LegacyMigrationTests.test_installed_mtls_source_migration_and_retry",
+                        "test_legacy_migration.LegacyMigrationTests.test_installed_mtls_source_migration_and_retry",
                     ],
                     env=env,
                     text=True,
@@ -502,8 +507,9 @@ class LegacyMigrationTests(unittest.TestCase):
                 )
                 self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
             return
+        from test_roundtrip import identity
+
         from dispatch_core import transport
-        from tests.test_roundtrip import identity
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
