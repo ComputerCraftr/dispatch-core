@@ -109,7 +109,7 @@ class FailedWorkerTests(unittest.TestCase):
                 worker.reconcile_timeout(
                     candidate,
                     retirement_digest=proof,
-                    verify_timeout=lambda _, value=verified: value,
+                    verify_timeout=(lambda _: True) if verified else (lambda _: False),
                 )
             self.assertIsNone(worker.run_once())
         worker.reconcile_timeout(

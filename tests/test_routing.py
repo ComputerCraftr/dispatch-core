@@ -4,6 +4,7 @@
 import hmac
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -196,7 +197,20 @@ class Routes(unittest.TestCase):
             cli.enqueue_routed(
                 config, lane, offer.binding, offer.task, offer.parameters
             )
-            worker.run_once(expected_task=offer.task)
+            result = subprocess.check_output(
+                [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "dispatch_core.cli",
+                    "--config",
+                    str(config),
+                    "worker",
+                    "--once",
+                ],
+                timeout=15,
+            )
+            self.assertEqual(json.loads(result), {"task": offer.task})
             actual, payload = worker.result(offer.task)
             self.assertEqual(actual, phase)
             assert payload is not None
