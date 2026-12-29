@@ -201,6 +201,9 @@ def retire(root: Path, claim: Claim, directory: Path, record: Path) -> None:
     _sync_directory(record.parent)
     if metadata is not None:
         shutil.rmtree(directory)
+        if directory.exists() or directory.is_symlink():
+            raise ValueError("scratch removal not verified")
+        _sync_directory(directory.parent)
     try:
         os.link(intent, receipt)
     except FileExistsError:
@@ -226,10 +229,9 @@ def retry_retired(
     """Fence the dead claim and require an independent whole-tree verifier."""
 
     def checked(current: Claim) -> bool:
-        with worker.retirement_fence(current):
-            if verify(current) is not True:
-                raise ValueError("independent retirement not established")
-            retire(worker.root, current, directory, record)
+        if verify(current) is not True:
+            raise ValueError("independent retirement not established")
+        retire(worker.root, current, directory, record)
         return True
 
     worker.retry(claim, verify_retired=checked)

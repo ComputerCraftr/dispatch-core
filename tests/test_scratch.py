@@ -19,10 +19,65 @@ from typing import cast
 from unittest.mock import patch
 
 from dispatch_core import cli, scratch
+from dispatch_core.host_lease import linux_reaper
 from dispatch_core.worker import Claim, Worker
 
 
 class ScratchTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "requires child adoption")
+    def test_sweep_after_killed_owner_and_adopted_child(self) -> None:
+        self.assertTrue(linux_reaper.acquire())
+        self.addCleanup(linux_reaper.restore)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            worker = Worker(root, {"hold": lambda _p, _c: b"ok"})
+            worker.enqueue("adoption", "hold", b"input")
+            with subprocess.Popen(
+                [
+                    sys.executable,
+                    "-B",
+                    str(Path(__file__).with_name("scratch_owner.py")),
+                    str(root),
+                ],
+                env={
+                    **os.environ,
+                    "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+                },
+                stdout=subprocess.PIPE,
+            ) as owner:
+                assert owner.stdout is not None
+                child, name, pid = json.loads(owner.stdout.readline())
+                directory = Path(name)
+                self.assertEqual(pid, owner.pid)
+                owner.kill()
+                owner.wait(timeout=10)
+                self.assertIsNone(
+                    os.waitid(os.P_PID, child, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                )
+                try:
+                    self.assertEqual(
+                        scratch.sweep_verified(worker, lambda _: False), (0, 1)
+                    )
+                    self.assertTrue(directory.exists())
+                finally:
+                    os.kill(child, signal.SIGKILL)
+                    reaped, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+                self.assertEqual(
+                    scratch.sweep_verified(
+                        worker,
+                        lambda c: (
+                            c.pid == pid
+                            and reaped == child
+                            and not linux_reaper.has_children()
+                        ),
+                    ),
+                    (1, 0),
+                )
+                self.assertFalse(directory.exists())
+                self.assertEqual(worker.result("adoption"), ("queued", None))
+                self.assertEqual(scratch.sweep_verified(worker, lambda _: True), (0, 0))
+
     def test_sigkill_orphan_requires_fence_and_independent_retirement(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
@@ -32,7 +87,8 @@ class ScratchTests(unittest.TestCase):
             dummy = subprocess.Popen(
                 [sys.executable, "-c", "import time; time.sleep(60)"]
             )
-            script = """import json,sys,time\nfrom dataclasses import asdict\nfrom pathlib import Path\nfrom dispatch_core.worker import Worker\nfrom dispatch_core import cli, scratch\nw=Worker(Path(sys.argv[1]), {"fixture":lambda p,c:b"ok"})\nclaim,_,_=w._claim()\nd,r=scratch.create(w.root,claim,Path(sys.argv[2]))\nprint(json.dumps({"claim":asdict(claim),"directory":str(d),"record":str(r)}),flush=True)\ntime.sleep(60)\n"""
+            script = """import json,sys,time\nfrom dataclasses import asdict\nfrom pathlib import Path\nfrom dispatch_core.host_lease import linux_reaper
+from dispatch_core.worker import Worker\nfrom dispatch_core import cli, scratch\nw=Worker(Path(sys.argv[1]), {"fixture":lambda p,c:b"ok"})\nclaim,_,_=w._claim()\nd,r=scratch.create(w.root,claim,Path(sys.argv[2]))\nprint(json.dumps({"claim":asdict(claim),"directory":str(d),"record":str(r)}),flush=True)\ntime.sleep(60)\n"""
             owner = subprocess.Popen(
                 [sys.executable, "-B", "-c", script, str(root), os.getcwd()],
                 stdout=subprocess.PIPE,
