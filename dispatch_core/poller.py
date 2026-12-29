@@ -15,9 +15,9 @@ import stat
 import subprocess
 import sys
 import threading
-from dataclasses import dataclass
-from contextlib import contextmanager
 from collections.abc import Generator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
@@ -196,13 +196,14 @@ def deliver(
     if not isinstance(output, bytes) or not 0 < len(output) <= 262144:
         raise ValueError("invalid verified terminal output")
     try:
-        routing.finish(config, offer, phase == "qualified", output)
+        packet_hash = routing.finish(config, offer, phase == "qualified", output)
     except OSError:
         return False
     except ValueError as error:
         if str(error) != "truncated receipt":
             raise
         return False
+    worker.acknowledge_delivery(offer.task, phase, output, packet_hash)
     _done(journal, offer)
     return True
 
@@ -364,7 +365,14 @@ def reconcile_expired(
             worker.retire_broker_expiry(
                 claim, config=config, offer=offer, acknowledgement=ack
             )
-        elif phase not in {"qualified", "failed"}:
+        elif phase in {"qualified", "failed"}:
+            _, output = worker.result(offer.task)
+            if output is None:
+                return False
+            worker.acknowledge_delivery(
+                offer.task, phase, output, hashlib.sha256(ack).hexdigest()
+            )
+        else:
             return False
         _done(journal, offer)
         return True

@@ -654,7 +654,7 @@ def discover(
     return offer
 
 
-def finish(config: Path, offer: Offer, passed: bool, output: bytes) -> None:
+def finish(config: Path, offer: Offer, passed: bool, output: bytes) -> str:
     cfg = setup.private_json(config)
     packet = RESULT + encode(
         dict(offer=json.loads(encode_offer(offer)), passed=passed, output=output.hex())
@@ -662,3 +662,4 @@ def finish(config: Path, offer: Offer, passed: bool, output: bytes) -> None:
     sender.send_packet(
         config, packet, RESULT, Path(str(cfg["spool"])), str(cfg["server_name"])
     )
+    return digest(packet)

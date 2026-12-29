@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from . import database, receipts
+from . import database, lifecycle, receipts
 from .fields import fields, strings
 
 MAX_INPUT = 65_536
@@ -174,6 +174,9 @@ class Worker:
                 ("resources", "TEXT NOT NULL DEFAULT ''"),
                 ("owner_start", "TEXT"),
                 ("owner_boot", "TEXT"),
+                ("route_phase", "TEXT"),
+                ("receipt_key", "TEXT"),
+                ("result_hash", "TEXT"),
             ):
                 if name not in existing:
                     db.execute(f"ALTER TABLE worker_jobs ADD COLUMN {name} {spec}")
@@ -224,6 +227,7 @@ class Worker:
         *,
         priority: int = 0,
         resources: Resources = Resources(),
+        routed: bool = False,
     ) -> None:
         if (
             type(task) is not str
@@ -254,8 +258,15 @@ class Worker:
             db.execute("INSERT INTO work VALUES (?, 'queued', NULL, NULL)", (task,))
             receipts.require(db, task, ("result",))
             db.execute(
-                "INSERT INTO worker_jobs(id,callback,input,priority,resources) VALUES (?,?,?,?,?)",
-                (task, callback, payload, priority, resource_data),
+                "INSERT INTO worker_jobs(id,callback,input,priority,resources,route_phase) VALUES (?,?,?,?,?,?)",
+                (
+                    task,
+                    callback,
+                    payload,
+                    priority,
+                    resource_data,
+                    "queued" if routed else None,
+                ),
             )
 
     def _claim(
@@ -263,9 +274,7 @@ class Worker:
     ) -> tuple[Claim, str, bytes] | None:
         pid, start, boot = _identity()
         with self._db() as db:
-            active = db.execute(
-                "SELECT resources FROM work JOIN worker_jobs USING(id) WHERE phase='running'"
-            ).fetchall()
+            active = db.execute(lifecycle.ACTIVE).fetchall()
             if len(active) >= self.budget.max_jobs:
                 return None
             used = [_decode_resources(row[0]) for row in active]
@@ -290,7 +299,7 @@ class Worker:
                 ):
                     raise ValueError("claim changed")
                 db.execute(
-                    "UPDATE worker_jobs SET epoch=?,nonce=?,pid=?,heartbeat=?,owner_start=?,owner_boot=? WHERE id=?",
+                    "UPDATE worker_jobs SET epoch=?,nonce=?,pid=?,heartbeat=?,owner_start=?,owner_boot=?,route_phase=CASE WHEN route_phase='queued' THEN 'admitting' ELSE route_phase END WHERE id=?",
                     (claim.epoch, claim.nonce, pid, time.time_ns(), start, boot, task),
                 )
                 return claim, callback, payload
@@ -322,6 +331,12 @@ class Worker:
                 (time.time_ns(), claim.task),
             )
 
+    def acknowledge_delivery(
+        self, task: str, phase: str, output: bytes, packet_hash: str
+    ) -> None:
+        with self._db() as db:
+            lifecycle.release(db, task, phase, output, packet_hash)
+
     def _finish(self, claim: Claim, output: bytes) -> None:
         if _identity() != (claim.pid, claim.start, claim.boot):
             raise ValueError("claim belongs to another process")
@@ -329,6 +344,7 @@ class Worker:
             raise ValueError("invalid response")
         with self._db() as db:
             self._fenced(db, claim)
+            lifecycle.reporting(db, claim, output)
             if not receipts.accept(db, claim.task, claim.nonce, "result", output):
                 raise ValueError("required result gate is incomplete")
 
@@ -347,6 +363,7 @@ class Worker:
         evidence = failure.receipt()
         if not 0 < len(evidence) <= MAX_OUTPUT:
             raise ValueError("invalid failure receipt")
+        lifecycle.reporting(db, claim, evidence)
         db.execute("UPDATE worker_jobs SET output=? WHERE id=?", (evidence, claim.task))
         db.execute(
             "UPDATE work SET phase='failed',evidence=? WHERE id=?",
@@ -451,15 +468,20 @@ class Worker:
             return
         if row is None or (row[1], *row[3:]) != exact:
             raise ValueError("expiry claim or routed payload changed")
+        self.verify_dead_owner(claim)
+        scratch.verify_tree_retired(self.root, claim)
         with self.retirement_fence(claim) as db:
             row = db.execute(
                 "SELECT callback,input FROM worker_jobs WHERE id=?", (claim.task,)
             ).fetchone()
             if row != (offer.binding, expected_payload):
                 raise ValueError("routed payload changed")
-            scratch.verify_tree_retired(self.root, claim)
             db.execute(
                 "UPDATE work SET phase='expired',evidence=? WHERE id=?",
+                (evidence, claim.task),
+            )
+            db.execute(
+                "UPDATE worker_jobs SET route_phase='released',receipt_key=? WHERE id=?",
                 (evidence, claim.task),
             )
 
@@ -499,6 +521,10 @@ class Worker:
                 != 1
             ):
                 raise ValueError("queued offer changed")
+            db.execute(
+                "UPDATE worker_jobs SET route_phase='released',receipt_key=? WHERE id=?",
+                (evidence, offer.task),
+            )
 
     def _execute(self, claim: Claim, name: str, payload: bytes) -> None:
         try:
@@ -537,21 +563,23 @@ class Worker:
     @contextmanager
     def retirement_fence(self, claim: Claim) -> Generator[sqlite3.Connection]:
         """Keep the exact dead-owner generation stable during retirement."""
-        if type(claim.pid) is not int or claim.pid <= 1:
-            raise ValueError("invalid owner PID")
+        self.verify_dead_owner(claim)
         with self._db() as db:
             self._fenced(db, claim)
-            if _start(1) != claim.boot:
-                raise ValueError("boot identity changed; ownership uncertain")
-            try:
-                os.kill(claim.pid, 0)
-            except ProcessLookupError:
-                pass
-            except PermissionError as error:
-                raise ValueError("owner state unknown") from error
-            else:
-                raise ValueError("owner remains live or identity is uncertain")
             yield db
+
+    @staticmethod
+    def verify_dead_owner(claim: Claim) -> None:
+        """Verify disappearance outside the transaction and fence the immutable claim inside."""
+        if type(claim.pid) is not int or claim.pid <= 1 or _start(1) != claim.boot:
+            raise ValueError("invalid or changed owner boot identity")
+        try:
+            os.kill(claim.pid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError as error:
+            raise ValueError("owner state unknown") from error
+        raise ValueError("owner remains live or identity is uncertain")
 
     def retry(self, claim: Claim, *, verify_retired: Callable[[Claim], bool]) -> None:
         """Fence a dead claim through verification and requeue in one transaction.
@@ -559,6 +587,10 @@ class Worker:
         The independent verifier must not reenter this journal.
         """
         with self.retirement_fence(claim) as db:
+            if db.execute(
+                "SELECT route_phase FROM worker_jobs WHERE id=?", (claim.task,)
+            ).fetchone() != (None,):
+                raise ValueError("a routed generation must not be retried")
             if verify_retired(claim) is not True:
                 raise ValueError("retirement not verified")
             db.execute(

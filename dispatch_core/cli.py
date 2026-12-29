@@ -24,7 +24,7 @@ from typing import Any, cast
 from verified_tooling.process import linux_reaper
 from verified_tooling.process.process_group import GroupInterrupted, run_group
 
-from . import database, scratch
+from . import database, lifecycle, scratch
 from .fields import arguments, fields, pairs, strings
 from .worker import MAX_OUTPUT, Budget, Claim, Resources, RetiredFailure, Worker
 
@@ -305,6 +305,8 @@ def _callback(
                     stream.write(parameters)
                     info = os.fstat(stream.fileno())
                     parameter_identity = (info.st_dev, info.st_ino)
+            if parameters is not None:
+                lifecycle.progress(root, claim, "admitting", "running")
             deadline = time.monotonic() + policy["timeout"]
             output = _capture(
                 policy["argv"],
@@ -345,6 +347,9 @@ def _callback(
             if fallback is not None:
                 fallback.cleanup()
             elif record is not None and started and len(retired) == len(started):
+                if parameters is not None:
+                    lifecycle.progress(root, claim, "running", "killing_tree")
+                    lifecycle.progress(root, claim, "killing_tree", "cleaning_scratch")
                 scratch.retire(root, claim, directory, record)
                 scratch.record_tree_retired(root, claim, len(retired))
                 if failure is not None:
@@ -494,6 +499,7 @@ def enqueue_routed(
         task,
         binding,
         payload,
+        routed=True,
         priority=policy["priority"],
         resources=policy["resources"],
     )
@@ -504,9 +510,7 @@ def routed_capacity(config_path: Path) -> tuple[int, tuple[int, int, int]]:
     """Snapshot the same durable charges enforced by the worker admission."""
     worker = configured_worker(config_path)
     with database.transaction(worker.root / "dispatch.sqlite") as db:
-        rows = db.execute(
-            "SELECT resources FROM work JOIN worker_jobs USING(id) WHERE phase='running'"
-        ).fetchall()
+        rows = db.execute(lifecycle.ACTIVE).fetchall()
     used = [0, 0, 0]
     for (raw,) in rows:
         if not isinstance(raw, str) or not raw:
@@ -545,9 +549,7 @@ def routed_fits(config_path: Path, target: str) -> bool:
         raise ValueError("unknown target")
     wanted: Resources = targets[target][0]["resources"]
     with database.transaction(worker.root / "dispatch.sqlite") as db:
-        rows = db.execute(
-            "SELECT resources FROM work JOIN worker_jobs USING(id) WHERE phase='running'"
-        ).fetchall()
+        rows = db.execute(lifecycle.ACTIVE).fetchall()
     if len(rows) >= worker.budget.max_jobs:
         return False
     active: list[Resources] = []
