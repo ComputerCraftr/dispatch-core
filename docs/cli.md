@@ -242,7 +242,8 @@ interpreter or budget require operator review.
 Keep an immutable copy of the last acknowledged contract and producer file.
 For a drained upgrade, the receiver's private `renewals` list names the existing
 route journal, lane and absolute authority file. That file identifies the
-previous contract path, saved producer path and reviewed policy. Policy pins
+previous contract path (`previous`), saved producer path (`producer`),
+live kind path (`active`) and reviewed `policy`. Policy pins
 the peer, old and new module digests, installed Dispatch source digest,
 executor templates and next contract without its executor digest. Compute
 release fingerprints independently from the approved wheels. Never promote
@@ -258,6 +259,9 @@ The broker records the accepted revision before replying. Retrying a lost
 reply uses a new challenge. This relies on the trusted peer and installer,
 without hardware attestation.
 
-The receiver stages the verified local producer next to its authority file
-with suffix `.accepted`. Activate it only after successful worker startup.
+Stop independent admission and worker processes before switching.
+The poller lock only excludes other pollers. The receiver records the
+verified producer beside its authority under `.accepted` and atomically
+updates the active kind before replying. Resume submissions after the
+worker has installed its matching binding and resumed discovery.
 Keep the old service and policy available for rollback until then.

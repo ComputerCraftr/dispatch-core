@@ -178,7 +178,19 @@ def renew(config: Path, lane: str) -> None:
     targets = data["targets"]
     if not isinstance(targets, dict):
         raise ValueError("invalid targets")
-    local: dict[str, Any] = targets[lane]
+    local = fields(
+        cast(dict[str, object], targets)[lane],
+        {
+            "contract",
+            "contract_sha256",
+            "capability",
+            "project",
+            "runtime",
+            "executable_sha256",
+            "argv",
+            "validator",
+        },
+    )
     previous = setup.private_json(Path(str(local["contract"])))
     if (
         workloads.fingerprint(previous) != local["contract_sha256"]

@@ -38,7 +38,7 @@ class PollerDrainTests(unittest.TestCase):
             0o600,
         )
         self.worker = Worker(
-            self.root, {self.binding: lambda *_: b"ok", self.other: lambda *_: b"ok"}
+            self.root, {self.binding: lambda _payload, _claim: b"ok", self.other: lambda _payload, _claim: b"ok"}
         )
 
     def test_only_selected_lane_blocks_queued_and_running(self) -> None:
