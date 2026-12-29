@@ -55,7 +55,9 @@ class ReviewTests(unittest.TestCase):
             ).strip()
 
         git("init", "-q")
-        git("commit", "-q", "--allow-empty", "-m", "base")
+        pin = "1" * 40
+        git("update-index", "--add", "--cacheinfo", f"160000,{pin},verified_tooling")
+        git("commit", "-q", "-m", "base")
         base = git("rev-parse", "HEAD")
         (repo / "sample.py").write_text("raise RuntimeError('never execute')\n")
         (repo / "deploy").mkdir()
@@ -81,7 +83,7 @@ class ReviewTests(unittest.TestCase):
                     "repository": str(repo),
                     "source": source,
                     "base": base,
-                    "pin": base,
+                    "pin": pin,
                     "paths": ["sample.py", "deploy/run"],
                     "generation": 1,
                 }
@@ -96,7 +98,7 @@ class ReviewTests(unittest.TestCase):
         for packet in (
             replace(self.policy, project="bad/project").packet(self.tree, self.data),
             replace(self.policy, generation=2).packet(self.tree, self.data),
-            replace(self.policy, pin="1" * 40).packet(self.tree, self.data),
+            replace(self.policy, pin="2" * 40).packet(self.tree, self.data),
             self.policy.packet("2" * 40, self.data),
             self.packet[:-1],
             self.packet + b"!",
@@ -140,6 +142,166 @@ class ReviewTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             review.authorize(local, packet, response, self.key)
+
+    def test_standing_scope_accepts_distinct_exact_sources_and_fences_replay(
+        self,
+    ) -> None:
+        config = json.loads(self.auth.read_bytes())
+        config.update(mode="standing", source=None, pin_kind="gitlink")
+        self.auth.write_text(json.dumps(config))
+        standing = review.Policy.load(self.auth)
+        local = self.root / "local.json"
+        local.write_text(
+            json.dumps(
+                {
+                    "repository": str(standing.repository),
+                    "project": standing.project,
+                    "source": self.policy.source,
+                    "base": standing.base,
+                }
+            )
+        )
+        local.chmod(0o600)
+        handle = review.handler(self.journal, self.peer, self.key, self.auth)
+        challenge = review.inquiry(standing.project)
+        selected = review.authorize(local, challenge, handle(challenge), self.key)
+        self.assertEqual(selected.source, self.policy.source)
+        packet = selected.packet(self.tree, self.data)
+        self.assertEqual(
+            handle(packet), hmac.digest(self.key, review.ACK + packet, "sha256")
+        )
+        self.assertEqual(
+            handle(packet), hmac.digest(self.key, review.ACK + packet, "sha256")
+        )
+        with self.assertRaisesRegex(ValueError, "conflicting review"):
+            handle(packet[:-1] + bytes([packet[-1] ^ 1]))
+
+        repo = standing.repository
+        (repo / "sample.py").write_text("print('next')\n")
+
+        def git(*args: str) -> str:
+            return subprocess.check_output(
+                [
+                    "git",
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    *args,
+                ],
+                cwd=repo,
+                text=True,
+                timeout=10,
+            ).strip()
+
+        git("add", "sample.py")
+        git("commit", "-qm", "second")
+        second = git("rev-parse", "HEAD")
+        tree = git("rev-parse", "HEAD^{tree}")
+        path = self.root / "second.bundle"
+        git("bundle", "create", "--version=2", str(path), "HEAD", "^" + standing.base)
+        selected = replace(standing, source=second)
+        packet2 = selected.packet(tree, path.read_bytes())
+        self.assertEqual(
+            handle(packet2), hmac.digest(self.key, review.ACK + packet2, "sha256")
+        )
+        with self.assertRaises(ValueError):
+            handle(
+                replace(selected, paths=("sample.py",)).packet(tree, path.read_bytes())
+            )
+        with self.assertRaises(ValueError):
+            handle(replace(selected, source="a" * 40).packet(tree, path.read_bytes()))
+        with database.transaction(self.journal) as db:
+            self.assertEqual(
+                db.execute("SELECT source FROM review_inbox ORDER BY rowid").fetchall(),
+                [(self.policy.source,), (second,)],
+            )
+        with self.assertRaisesRegex(ValueError, "base tooling pin mismatch"):
+            wrong_pin = replace(selected, pin="2" * 40)
+            wrong_pin.check(wrong_pin.packet(tree, path.read_bytes()), self.root)
+        (repo / "outside.py").write_text("pass\n")
+        git("add", "outside.py")
+        git("commit", "-qm", "outside")
+        outside = git("rev-parse", "HEAD")
+        outside_tree = git("rev-parse", "HEAD^{tree}")
+        outside_bundle = self.root / "outside.bundle"
+        git(
+            "bundle",
+            "create",
+            "--version=2",
+            str(outside_bundle),
+            "HEAD",
+            "^" + standing.base,
+        )
+        with self.assertRaises(ValueError):
+            handle(
+                replace(standing, source=outside).packet(
+                    outside_tree, outside_bundle.read_bytes()
+                )
+            )
+        config["paths"] = ["sample.py"]
+        self.auth.write_text(json.dumps(config))
+        with self.assertRaisesRegex(ValueError, "authority changed"):
+            handle(packet2)
+
+    def test_standing_self_pin_uses_exact_base_without_gitlink(self) -> None:
+        repo = self.root / "tooling"
+        repo.mkdir()
+
+        def git(*args: str) -> str:
+            return subprocess.check_output(
+                [
+                    "git",
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    *args,
+                ],
+                cwd=repo,
+                text=True,
+                timeout=10,
+            ).strip()
+
+        git("init", "-q")
+        git("commit", "--allow-empty", "-qm", "base")
+        base = git("rev-parse", "HEAD")
+        (repo / "module.py").write_text("pass\n")
+        git("add", "module.py")
+        git("commit", "-qm", "candidate")
+        source, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+        bundle = self.root / "self.bundle"
+        git("bundle", "create", "--version=2", str(bundle), "HEAD", "^" + base)
+        config = {
+            "mode": "standing",
+            "pin_kind": "self",
+            "source": None,
+            "base": base,
+            "pin": base,
+            "generation": 1,
+            "project": "test/tooling",
+            "repository": str(repo),
+            "paths": ["module.py"],
+        }
+        self.auth.write_text(json.dumps(config))
+        standing = review.Policy.load(self.auth)
+        packet = replace(standing, source=source).packet(tree, bundle.read_bytes())
+        handle = review.handler(self.journal, self.peer, self.key, self.auth)
+        self.assertEqual(
+            handle(packet), hmac.digest(self.key, review.ACK + packet, "sha256")
+        )
+        config["pin"] = "a" * 40
+        self.auth.write_text(json.dumps(config))
+        with self.assertRaises(ValueError):
+            review.Policy.load(self.auth)
 
     def test_pending_review_does_not_block_other_handlers(self) -> None:
         server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
