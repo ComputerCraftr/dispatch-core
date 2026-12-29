@@ -605,12 +605,7 @@ def discover_once(
     return discovered
 
 
-def _loop(config: Path, settings: Settings) -> None:
-    journal = settings.spool / "poller.sqlite"
-    children: dict[str, subprocess.Popen[bytes]] = {}
-    beats: dict[str, tuple[threading.Event, threading.Thread]] = {}
-    fatal = threading.Event()
-    delay = settings.poll_seconds
+def _open_status(config: Path, settings: Settings, journal: Path) -> dict[str, str]:
     status_config = setup.private_json(config)
     status_enabled = status_config.get("peer_status") is True
     bindings: dict[str, str] = {}
@@ -622,6 +617,28 @@ def _loop(config: Path, settings: Settings) -> None:
             for lane in settings.lanes
         }
         control.announce(journal, str(status_config["local_pin"]), bindings)
+    return bindings
+
+
+def _exchange_status(config: Path, journal: Path, bindings: dict[str, str]) -> None:
+    if not bindings:
+        return
+    from . import control
+
+    try:
+        control.exchange(config, journal)
+    except (OSError, ValueError) as error:
+        print(f"Peer status delivery held ({type(error).__name__})", file=sys.stderr)
+    control.observe(journal, bindings)
+
+
+def _loop(config: Path, settings: Settings) -> None:
+    journal = settings.spool / "poller.sqlite"
+    children: dict[str, subprocess.Popen[bytes]] = {}
+    beats: dict[str, tuple[threading.Event, threading.Thread]] = {}
+    fatal = threading.Event()
+    delay = settings.poll_seconds
+    bindings = _open_status(config, settings, journal)
     try:
         while True:
             if fatal.is_set():
@@ -651,17 +668,7 @@ def _loop(config: Path, settings: Settings) -> None:
                 delay = settings.poll_seconds
             else:
                 delay = min(settings.max_backoff_seconds, delay * 1.5)
-            if status_enabled:
-                from . import control
-
-                try:
-                    control.exchange(config, journal)
-                except OSError:
-                    pass
-                except ValueError as error:
-                    if str(error) != "truncated receipt":
-                        raise
-                control.observe(journal, bindings)
+            _exchange_status(config, journal, bindings)
             fatal.wait(random.SystemRandom().uniform(delay * 0.8, delay))
     finally:
         for stop, _ in beats.values():
