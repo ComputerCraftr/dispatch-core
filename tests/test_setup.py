@@ -247,12 +247,12 @@ class SetupTests(unittest.TestCase):
                 )
                 tooling_records.append((name, "sha256=" + value, str(len(data))))
 
-            add_tooling("verified_tooling/__init__.py", b"")
-            add_tooling("verified_tooling/process/__init__.py", b"")
-            add_tooling(
-                "verified_tooling/process/process_group.py",
-                b"def run_group(*args, **kwargs): return 0\n",
-            )
+            base = source / "verified_tooling"
+            for module in [
+                base / "__init__.py",
+                *sorted((base / "process").glob("*.py")),
+            ]:
+                add_tooling(module.relative_to(source).as_posix(), module.read_bytes())
             add_tooling(
                 "verified_tooling-0.1.0.dist-info/METADATA",
                 b'Metadata-Version: 2.1\nName: verified-tooling\nVersion: 0.1.0\nRequires-Dist: ruff==0.17.8; extra == "quality"\nRequires-Dist: mypy==2.5.0; extra == "quality"\nRequires-Dist: pyright==1.1.414; extra == "quality"\nRequires-Dist: PyYAML==6.0.3; extra == "yaml"\n',
@@ -571,7 +571,6 @@ class SetupTests(unittest.TestCase):
             with zipfile.ZipFile(path, "w") as wheel:
                 wheel.writestr("dispatch_core/cli.py", "")
                 wheel.writestr("dispatch_core/setup.py", "")
-                wheel.writestr("dispatch_core/host_lease/process_group.py", "")
                 wheel.writestr(
                     "dispatch_core-0.1.0.dist-info/METADATA",
                     "Name: dispatch-core\nVersion: 0.1.0\nRequires-Dist: verified-tooling==0.1.0\n",
@@ -588,7 +587,6 @@ class SetupTests(unittest.TestCase):
         with zipfile.ZipFile(path, "w") as wheel:
             wheel.writestr("dispatch_core/cli.py", "")
             wheel.writestr("dispatch_core/setup.py", "")
-            wheel.writestr("dispatch_core/host_lease/process_group.py", "")
             wheel.writestr(
                 "dispatch_core-0.1.0.dist-info/METADATA",
                 "Name: dispatch-core\nVersion: 0.1.0\nRequires-Dist: verified-tooling==0.1.0\n",

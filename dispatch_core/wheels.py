@@ -70,6 +70,8 @@ def _verify_contents(data: bytes, *, tooling: bool = False) -> None:
             (
                 "verified_tooling/__init__.py",
                 "verified_tooling/process/process_group.py",
+                "verified_tooling/process/linux_reaper.py",
+                "verified_tooling/process/python_process.py",
             )
             if tooling
             else ("dispatch_core/cli.py", "dispatch_core/setup.py")
