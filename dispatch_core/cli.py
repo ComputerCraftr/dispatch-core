@@ -652,6 +652,7 @@ def main() -> None:
     route_mode = route.add_mutually_exclusive_group(required=True)
     route_mode.add_argument("--task")
     route_mode.add_argument("--kind")
+    route.add_argument("--source-id")
     args = parser.parse_args()
     if args.action == "submit":
         argv = args.argv[1:] if args.argv and args.argv[0] == "--" else args.argv
@@ -679,9 +680,14 @@ def main() -> None:
     elif args.action == "route":
         module = "kinds" if args.kind else "approval"
         producer = importlib.import_module(f"{__package__}.{module}")
-        print(
-            json.dumps({"task": producer.submit(args.config, args.kind or args.task)})
+        if args.source_id is not None and not args.kind:
+            parser.error("--source-id requires --kind")
+        task = (
+            producer.submit(args.config, args.kind, args.source_id)
+            if args.kind
+            else producer.submit(args.config, args.task)
         )
+        print(json.dumps({"task": task}))
     else:
         receiver = importlib.import_module(f"{__package__}.receiver")
         receiver.serve(args.config)

@@ -178,8 +178,13 @@ The [consumer](wake.md) must separately acknowledge the exact event.
 An operator can provision one private `kinds/<lane>.json` next to
 `headless.json` for a versioned lane already approved in the receiver.
 Run `dispatch --config /absolute/path/headless.json route --kind audit-v1`.
-Only the lane name is accepted. The producer supplies no command, path, cap
-or revision.
+By default the operator adapter resolves the current revision. Only contracts
+with `source_mode` set to `verified-history` accept an additional
+`--source-id <40 lowercase hex digits>`. The producer first checks the
+current clean source, then asks the same trusted verifier to establish the
+requested published identity. Its tooling pin must match the current pin.
+Enable this mode only for adapters that enforce approved ancestry and
+publication. Commands, paths and caps remain fixed.
 
 The submitting operator maintains one versioned JSON contract in private
 source control. Provision the same JSON object and its independently approved

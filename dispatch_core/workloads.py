@@ -42,8 +42,12 @@ def _inputs(value: object) -> dict[str, str]:
 
 
 def _contract(lane: str, local: dict[str, Any]) -> dict[str, Any]:
+    manifest = setup.private_json(Path(local["contract"]))
+    extra: set[str] = set()
+    if manifest.get("source_mode") == "verified-history":
+        extra.add("source_mode")
     data = fields(
-        setup.private_json(Path(local["contract"])),
+        manifest,
         {
             "schema",
             "lane",
@@ -55,7 +59,8 @@ def _contract(lane: str, local: dict[str, Any]) -> dict[str, Any]:
             "exclusive",
             "producer",
             "executor",
-        },
+        }
+        | extra,
     )
     if (
         data["schema"] != "dispatch-workload-v1"
@@ -177,6 +182,7 @@ def resolve(lane: str, value: object, *, producer: bool) -> dict[str, Any]:
         return dict(
             **commands,
             binding=fingerprint(contract),
+            source_mode=contract.get("source_mode", "current"),
             caps=caps,
             project=local["project"],
             executable_sha256=local["executable_sha256"],

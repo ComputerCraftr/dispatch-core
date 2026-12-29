@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -12,8 +13,8 @@ from . import approval, outbox, routing, setup, workloads
 from .fields import arguments, fields, pairs
 
 
-def submit(config: Path, lane: str) -> str:
-    """The producer supplies only a lane name. No command, path, cap or source override."""
+def submit(config: Path, lane: str, source_id: str | None = None) -> str:
+    """Resolve a source through the fixed operator verifier, with history opt-in."""
     routing.lanes([lane])
     template = config.parent / "kinds" / (lane + ".json")
     raw = setup.private_json(template)
@@ -26,6 +27,16 @@ def submit(config: Path, lane: str) -> str:
         json.loads(identity, object_pairs_hook=pairs),
         {"source", "tree", "pin", "bundle"},
     )
+    if source_id is not None:
+        if policy["source_mode"] != "verified-history" or not re.fullmatch(
+            "[0-9a-f]{40}", source_id
+        ):
+            raise ValueError("source selection not authorized")
+        identity = setup.run_tool([*argv, "verify", source_id], home=Path.home())
+        previous = fields(json.loads(identity, object_pairs_hook=pairs), set(ids))
+        if previous["source"] != source_id or previous["pin"] != ids["pin"]:
+            raise ValueError("unverified source or incompatible pin")
+        ids = previous
     parameters = {**ids, **caps}
     encoded = routing.parameters(routing.encode(parameters))
     ticket = os.urandom(32).hex()

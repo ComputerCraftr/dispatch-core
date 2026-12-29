@@ -408,6 +408,30 @@ class Routes(unittest.TestCase):
             with self.assertRaises(ValueError):
                 kinds.submit(self.config, lane)
 
+    def test_history_requires_explicit_binding_and_verified_identity(self) -> None:
+        path = self.install_kind()
+        lane = self.lanes[0]
+        (self.root / "source").write_text("2" * 40)
+        with self.assertRaises(ValueError):
+            kinds.submit(self.config, lane, "1" * 40)
+        manifest = self.root / "authority.json"
+        policy = setup.private_json(manifest) | dict(source_mode="verified-history")
+        setup.publish_file(manifest, routing.encode(policy), 0o600)
+        self.bindings[lane] = workloads.fingerprint(policy)
+        setup.publish_file(
+            path,
+            routing.encode(
+                setup.private_json(path) | dict(contract_sha256=self.bindings[lane])
+            ),
+            0o600,
+        )
+        with self.assertRaises(ValueError):
+            kinds.submit(self.config, lane, "--arbitrary")
+        task = kinds.submit(self.config, lane, "1" * 40)
+        offer = routing.parse_offer(self.request(lane))
+        self.assertEqual(offer.task, task)
+        self.assertEqual(json.loads(offer.parameters)["source"], "1" * 40)
+
     def test_kind_across_source_changes_with_exact_capacity_and_command(self) -> None:
         kind = self.install_kind()
         lane = self.lanes[0]
