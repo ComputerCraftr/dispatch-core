@@ -26,7 +26,10 @@ def deadline_from_verified(evidence: bytes, started: int) -> int:
     if len(evidence) <= 36:
         raise ValueError("invalid lease evidence")
     packet_size = struct.unpack("!I", evidence[:4])[0]
-    if not 0 < packet_size <= 8192 or len(evidence) <= 4 + packet_size + 32:
+    if (
+        not 0 < packet_size <= routing.MAX_OFFER_PACKET
+        or len(evidence) <= 4 + packet_size + 32
+    ):
         raise ValueError("invalid lease evidence")
     body = evidence[4 + packet_size + 32 :]
     value = fields(json.loads(body, object_pairs_hook=pairs), {"state", "remaining_ns"})

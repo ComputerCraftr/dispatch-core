@@ -235,8 +235,8 @@ def _failure_record(db: sqlite3.Connection, item: Approval) -> tuple[str, str]:
         json.loads(row[0], object_pairs_hook=pairs), {"offer", "passed", "output"}
     )
     require(terminal["passed"] is False and isinstance(terminal["output"], str))
-    offer = routing.parse_offer(routing.encode(terminal["offer"]))
-    require(offer.task == item.task and offer.ticket == item.ticket)
+    task, ticket = routing.terminal_reference(terminal["offer"])
+    require(task == item.task and ticket == item.ticket)
     try:
         payload = bytes.fromhex(terminal["output"])
         failure = fields(

@@ -23,10 +23,13 @@ def submit(config: Path, lane: str, source_id: str | None = None) -> str:
     argv = list(arguments(policy["source_argv"]))
     digest = policy["executable_sha256"]
     identity = setup.run_tool([*argv, "current"], home=Path.home())
-    ids = fields(
-        json.loads(identity, object_pairs_hook=pairs),
-        {"source", "tree", "pin", "bundle"},
-    )
+    observed = json.loads(identity, object_pairs_hook=pairs)
+    names = {"source", "tree", "pin", "bundle"}
+    if isinstance(observed, dict) and "attachment" in observed:
+        if policy.get("attachment") != "sha256-bytes-v1":
+            raise ValueError("attachment not authorized for producer lane")
+        names.add("attachment")
+    ids = fields(observed, names)
     if source_id is not None:
         if policy["source_mode"] != "verified-history" or not re.fullmatch(
             "[0-9a-f]{40}", source_id

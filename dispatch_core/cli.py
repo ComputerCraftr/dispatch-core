@@ -121,7 +121,11 @@ def _target(value: object) -> dict[str, Any]:
 def _resolved(name: str, raw: Any) -> tuple[dict[str, Any], str]:
     if "contract" in raw:
         policy = workloads.resolve(name, raw, producer=False)
-        return _target(policy) | {"authority": (name, raw)}, raw["contract_sha256"]
+        attachment = policy.pop("attachment", None)
+        result = _target(policy) | {"authority": (name, raw)}
+        if attachment is not None:
+            result["attachment"] = attachment
+        return result, raw["contract_sha256"]
     return _target(raw), _binding(name, raw)
 
 
@@ -518,10 +522,9 @@ def enqueue_routed(
 
     if routing.parameters(parameters) != parameters:
         raise ValueError("noncanonical routed parameters")
-    data = fields(
-        json.loads(parameters, object_pairs_hook=pairs),
-        {"source", "tree", "pin", "bundle", "cpu", "memory", "disk", "timeout"},
-    )
+    data = json.loads(parameters, object_pairs_hook=pairs)
+    if "attachment" in data and policy.get("attachment") != "sha256-bytes-v1":
+        raise ValueError("attachment not authorized for worker lane")
     resources = policy["resources"]
     for key in ("cpu", "memory", "disk", "timeout"):
         bound = policy["timeout"] if key == "timeout" else getattr(resources, key)

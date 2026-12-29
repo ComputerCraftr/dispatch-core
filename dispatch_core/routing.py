@@ -22,6 +22,9 @@ from .fields import fields, pairs, strings
 EXPIRY = b"dispatch-expiry-v1:"
 HEARTBEAT = b"dispatch-heartbeat-v1:"
 LEASE_NS = 45_000_000_000
+MAX_PARAMETERS = 32_000
+MAX_ATTACHMENT = 20 * 1024
+MAX_OFFER_PACKET = 66_000
 POLL = b"dispatch-discover-v1:"
 RESULT = b"dispatch-terminal-v1:"
 
@@ -48,7 +51,13 @@ def lanes(value: object) -> tuple[str, ...]:
 def parameters(raw: bytes) -> bytes:
     ids = {"source", "tree", "pin", "bundle"}
     caps = {"cpu", "memory", "disk", "timeout"}
-    data = fields(json.loads(raw, object_pairs_hook=pairs), ids | caps)
+    if type(raw) is not bytes or len(raw) > MAX_PARAMETERS:
+        raise ValueError("oversized source parameters")
+    decoded = json.loads(raw, object_pairs_hook=pairs)
+    names = ids | caps
+    if isinstance(decoded, dict) and "attachment" in decoded:
+        names.add("attachment")
+    data = fields(decoded, names)
     for name in ids:
         width = 64 if name == "bundle" else 40
         if type(data[name]) is not str or not re.fullmatch(
@@ -58,6 +67,20 @@ def parameters(raw: bytes) -> bytes:
     for name in caps:
         if type(data[name]) is not int or not 0 < data[name] < 2**63:
             raise ValueError("invalid resource request")
+    if "attachment" in data:
+        text = data["attachment"]
+        if not isinstance(text, str) or len(text) > 4 * ((MAX_ATTACHMENT + 2) // 3):
+            raise ValueError("invalid attachment")
+        try:
+            payload = base64.b64decode(text, validate=True)
+        except (ValueError, TypeError) as error:
+            raise ValueError("invalid attachment") from error
+        if (
+            not 0 < len(payload) <= MAX_ATTACHMENT
+            or base64.b64encode(payload).decode("ascii") != text
+            or digest(payload) != data["bundle"]
+        ):
+            raise ValueError("attachment identity mismatch")
     return encode(data)
 
 
@@ -129,6 +152,42 @@ def parse_offer(raw: bytes) -> Offer:
     return Offer(**data)
 
 
+def terminal_offer(offer: Offer) -> dict[str, object]:
+    """Do not copy an attachment into terminal result receipts."""
+    data: dict[str, object] = {
+        "lane": offer.lane,
+        "ticket": offer.ticket,
+        "task": offer.task,
+        "binding": offer.binding,
+        "worker": offer.worker,
+        "claim_gen": offer.claim_gen,
+    }
+    if "attachment" not in json.loads(offer.parameters):
+        data["parameters"] = offer.parameters.hex()
+    return data
+
+
+def terminal_reference(value: object) -> tuple[str, str]:
+    """Validate compact or legacy terminal identity without exposing payloads."""
+    if not isinstance(value, dict):
+        raise TypeError("invalid terminal offer")
+    if "parameters" in value:
+        offer = parse_offer(encode(value))
+        return offer.task, offer.ticket
+    data = fields(value, {"lane", "ticket", "task", "binding", "worker", "claim_gen"})
+    lanes([data["lane"]])
+    if (
+        any(
+            not isinstance(data[k], str) or not re.fullmatch("[a-f0-9]{64}", data[k])
+            for k in ("ticket", "task", "binding", "worker")
+        )
+        or type(data["claim_gen"]) is not int
+        or data["claim_gen"] <= 0
+    ):
+        raise ValueError("invalid compact terminal offer")
+    return data["task"], data["ticket"]
+
+
 def _schema(db: sqlite3.Connection) -> None:
     db.execute(
         "CREATE TABLE IF NOT EXISTS work (id TEXT PRIMARY KEY, phase TEXT NOT NULL, generation TEXT, evidence TEXT)"
@@ -166,7 +225,7 @@ def expire(journal: Path) -> int:
             )
             body = encode(
                 dict(
-                    offer=json.loads(encode_offer(offer)),
+                    offer=terminal_offer(offer),
                     passed=False,
                     output=output.hex(),
                 )
@@ -447,23 +506,21 @@ def _finish(journal: Path, allowed: tuple[str, ...], body: bytes, peer: str) -> 
     data = fields(
         json.loads(body, object_pairs_hook=pairs), {"offer", "passed", "output"}
     )
-    offer = parse_offer(encode(data["offer"]))
+    reference = data["offer"]
+    task, ticket = terminal_reference(reference)
     payload = bytes.fromhex(data["output"])
-    if (
-        type(data["passed"]) is not bool
-        or not 0 < len(payload) <= 262144
-        or offer.worker != peer
-        or offer.lane not in allowed
-    ):
+    if type(data["passed"]) is not bool or not 0 < len(payload) <= 262144:
         raise ValueError("invalid terminal payload")
-    task, ticket = offer.task, offer.ticket
     with database.transaction(journal) as db:
         row = db.execute(
-            """SELECT offer,phase,evidence FROM routes JOIN work ON id=task AND work.generation=ticket
-          WHERE task=? AND ticket=? AND worker=? AND claim_gen=?""",
-            (task, ticket, peer, offer.claim_gen),
+            """SELECT offer,phase,evidence,worker,claim_gen FROM routes JOIN work ON id=task AND work.generation=ticket
+          WHERE task=? AND ticket=?""",
+            (task, ticket),
         ).fetchone()
-        if not row or row[0] != encode_offer(replace(offer, worker="", claim_gen=0)):
+        if not row or row[3] != peer or type(row[4]) is not int or row[4] <= 0:
+            raise ValueError("unregistered or stale claim")
+        offer = replace(parse_offer(row[0]), worker=peer, claim_gen=row[4])
+        if offer.lane not in allowed or terminal_offer(offer) != reference:
             raise ValueError("unregistered or stale claim")
         _schema(db)
         lease = db.execute(
@@ -478,7 +535,7 @@ def _finish(journal: Path, allowed: tuple[str, ...], body: bytes, peer: str) -> 
             receipts.accept(db, task, ticket, "result", body)
             if not data["passed"]:
                 db.execute("UPDATE work SET phase='failed' WHERE id=?", (task,))
-        elif row[1:] != (phase, digest(body)):
+        elif row[1:3] != (phase, digest(body)):
             raise ValueError("conflicting terminal result")
 
 
@@ -522,7 +579,7 @@ def _lease_status(
         )
         expected = encode(
             {
-                "offer": json.loads(encode_offer(offer)),
+                "offer": terminal_offer(offer),
                 "passed": False,
                 "output": failure.hex(),
             }
@@ -577,10 +634,10 @@ def lease_status(config: Path, offer: Offer) -> tuple[str, bytes]:
 
 def verify_expiry(config: Path, offer: Offer, evidence: bytes) -> None:
     """Recheck the original broker request and authentic terminal ACK."""
-    if type(evidence) is not bytes or not 37 < len(evidence) <= 16384:
+    if type(evidence) is not bytes or not 37 < len(evidence) <= MAX_OFFER_PACKET + 1024:
         raise ValueError("invalid expiry evidence")
     size = struct.unpack("!I", evidence[:4])[0]
-    if not 0 < size <= 8192 or len(evidence) <= 4 + size + 32:
+    if not 0 < size <= MAX_OFFER_PACKET or len(evidence) <= 4 + size + 32:
         raise ValueError("invalid expiry evidence")
     packet, reply = evidence[4 : 4 + size], evidence[4 + size :]
     if not packet.startswith(EXPIRY):
@@ -609,10 +666,10 @@ def handler(journal: Path, allowed: object, key: bytes, peer: str) -> transport.
     permitted = lanes(allowed)
 
     def serve(packet: bytes) -> bytes:
-        if packet.startswith(EXPIRY) and len(packet) <= 8192:
+        if packet.startswith(EXPIRY) and len(packet) <= MAX_OFFER_PACKET:
             raw = _lease_status(journal, permitted, peer, packet[len(EXPIRY) :])
             return transport.Reply(hmac.digest(key, packet + raw, "sha256") + raw)
-        if packet.startswith(HEARTBEAT) and len(packet) <= 8192:
+        if packet.startswith(HEARTBEAT) and len(packet) <= MAX_OFFER_PACKET:
             _renew(journal, permitted, peer, packet[len(HEARTBEAT) :])
             return hmac.digest(key, HEARTBEAT + packet, "sha256")
         if packet.startswith(POLL) and len(packet) <= 8192:
@@ -670,7 +727,7 @@ def discover(
 def finish(config: Path, offer: Offer, passed: bool, output: bytes) -> str:
     cfg = setup.private_json(config)
     packet = RESULT + encode(
-        dict(offer=json.loads(encode_offer(offer)), passed=passed, output=output.hex())
+        dict(offer=terminal_offer(offer), passed=passed, output=output.hex())
     )
     sender.send_packet(
         config, packet, RESULT, Path(str(cfg["spool"])), str(cfg["server_name"])

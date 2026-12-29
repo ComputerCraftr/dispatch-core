@@ -131,6 +131,17 @@ class RenewalTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_renewal(old, policy, self.report, "a" * 64)
 
+    def test_attachment_mode_is_opt_in_and_cannot_downgrade(self) -> None:
+        policy = copy.deepcopy(self.policy)
+        policy["contract"]["attachment"] = "sha256-bytes-v1"
+        renewed = verify_renewal(self.old, policy, self.report, "a" * 64)
+        self.assertEqual(renewed["attachment"], "sha256-bytes-v1")
+        old = copy.deepcopy(self.old)
+        old["attachment"] = "sha256-bytes-v1"
+        del policy["contract"]["attachment"]
+        with self.assertRaisesRegex(ValueError, "downgrade"):
+            verify_renewal(old, policy, self.report, "a" * 64)
+
 
 class InstalledDigestTests(unittest.TestCase):
     def test_package_identity_and_symlink_refusal(self) -> None:

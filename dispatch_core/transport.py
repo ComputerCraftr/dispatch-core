@@ -16,6 +16,7 @@ import threading
 from collections.abc import Callable
 
 MAX_PACKET = 1_048_576
+MAX_FRAMED_REPLY = 67_000
 
 
 class Reply(bytes):
@@ -55,7 +56,7 @@ def serve_one(
     for option in options:
         try:
             ack = option(packet)
-            if isinstance(ack, Reply) and 32 <= len(ack) <= 8192:
+            if isinstance(ack, Reply) and 32 <= len(ack) <= MAX_FRAMED_REPLY:
                 ack = struct.pack("!I", len(ack)) + ack
             elif type(ack) is not bytes or len(ack) != 32:
                 raise ValueError("invalid acknowledgement")
@@ -146,7 +147,7 @@ def transmit(
         connection.sendall(struct.pack("!I", len(packet)) + packet)
         if framed:
             size = struct.unpack("!I", _read(connection, 4))[0]
-            if not 32 <= size <= 8192:
+            if not 32 <= size <= MAX_FRAMED_REPLY:
                 raise ValueError("invalid reply")
             return _read(connection, size)
         return _read(connection, 32)

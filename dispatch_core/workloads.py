@@ -46,6 +46,8 @@ def _contract(lane: str, local: dict[str, Any]) -> dict[str, Any]:
     extra: set[str] = set()
     if manifest.get("source_mode") == "verified-history":
         extra.add("source_mode")
+    if manifest.get("attachment") == "sha256-bytes-v1":
+        extra.add("attachment")
     data = fields(
         manifest,
         {
@@ -179,6 +181,8 @@ def _renew_contract(value: object, *, executor: bool) -> dict[str, Any]:
     }
     if executor:
         keys.add("executor")
+    if isinstance(value, dict) and "attachment" in value:
+        keys.add("attachment")
     if _has_source_mode(value):
         keys.add("source_mode")
     data = fields(value, keys)
@@ -190,6 +194,7 @@ def _renew_contract(value: object, *, executor: bool) -> dict[str, Any]:
         or data["revision"] < 1
         or not isinstance(data["capability"], str)
         or not re.fullmatch("[a-z][a-z0-9-]{0,60}-v[0-9]+", data["capability"])
+        or data.get("attachment", "sha256-bytes-v1") != "sha256-bytes-v1"
         or data.get("source_mode", "current") not in ("current", "verified-history")
         or ("source_mode" in data and data["source_mode"] != "verified-history")
         or type(data["priority"]) is not int
@@ -291,6 +296,10 @@ def verify_renewal(
         ("verified-history", "verified-history"),
     ):
         raise ValueError("renewal source mode changed")
+    if old.get("attachment") is not None and old.get("attachment") != new.get(
+        "attachment"
+    ):
+        raise ValueError("renewal attachment downgrade")
     old_inputs, new_inputs = _inputs(old["inputs"]), _inputs(new["inputs"])
     if (
         not {"origin", "anchor", "selection"} <= old_inputs.keys()
@@ -352,12 +361,18 @@ def resolve(lane: str, value: object, *, producer: bool) -> dict[str, Any]:
             **commands,
             binding=fingerprint(contract),
             source_mode=contract.get("source_mode", "current"),
+            **(
+                {"attachment": contract["attachment"]}
+                if "attachment" in contract
+                else {}
+            ),
             caps=caps,
             project=local["project"],
             executable_sha256=local["executable_sha256"],
         )
     return dict(
         **commands,
+        **({"attachment": contract["attachment"]} if "attachment" in contract else {}),
         cwd=local["project"],
         priority=contract["priority"],
         timeout=caps["timeout"],
