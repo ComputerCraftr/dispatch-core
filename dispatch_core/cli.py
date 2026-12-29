@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import importlib
 import json
 import os
+import re
 import secrets
 import signal
 import stat
@@ -17,13 +19,13 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
-from . import scratch
+from . import database, scratch
 from .fields import arguments, fields, pairs, strings
 from .host_lease import linux_reaper
 from .host_lease.process_group import GroupInterrupted, run_group
-from .worker import MAX_OUTPUT, Budget, Claim, Resources, Worker
+from .worker import MAX_OUTPUT, Budget, Claim, Resources, RetiredFailure, Worker
 
 MAX_CONFIG = 1_048_576
 _service_stop = threading.Event()
@@ -135,6 +137,51 @@ def _scratch_capable() -> bool:
         return False
 
 
+def _check_parameters(path: Path, expected: bytes, identity: tuple[int, int]) -> None:
+    before = path.lstat()
+    if (
+        not stat.S_ISREG(before.st_mode)
+        or before.st_uid != os.getuid()
+        or before.st_nlink != 1
+        or before.st_mode & 0o077
+        or before.st_size != len(expected)
+        or (before.st_dev, before.st_ino) != identity
+    ):
+        raise ValueError("routed parameters changed")
+    content = path.read_bytes()
+    after = path.lstat()
+    if (
+        before.st_dev,
+        before.st_ino,
+        before.st_size,
+        before.st_mtime_ns,
+        before.st_ctime_ns,
+    ) != (
+        after.st_dev,
+        after.st_ino,
+        after.st_size,
+        after.st_mtime_ns,
+        after.st_ctime_ns,
+    ) or content != expected:
+        raise ValueError("routed parameters changed")
+
+
+def _check_optional_parameters(
+    path: Path | None, expected: bytes | None, identity: tuple[int, int] | None
+) -> None:
+    if path is None:
+        return
+    if expected is None or identity is None:
+        raise ValueError("missing routed parameter identity")
+    _check_parameters(path, expected, identity)
+
+
+class _RoutedFailure(Exception):
+    def __init__(self, output: bytes) -> None:
+        self.output = output
+        super().__init__("supervised routed command failed")
+
+
 def _capture(
     argv: tuple[str, ...],
     cwd: Path,
@@ -142,7 +189,17 @@ def _capture(
     directory: Path | None,
     retired: list[bool],
     started: list[bool],
+    parameter_file: Path | None = None,
 ) -> bytes:
+    environment = os.environ.copy()
+    if directory is not None:
+        environment.update(
+            {"TMPDIR": str(directory), "TMP": str(directory), "TEMP": str(directory)}
+        )
+    if parameter_file is not None:
+        environment["DISPATCH_PARAMETERS_FILE"] = str(parameter_file)
+    else:
+        environment.pop("DISPATCH_PARAMETERS_FILE", None)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("target timeout")
@@ -164,16 +221,7 @@ def _capture(
         code = run_group(
             argv,
             cwd=cwd,
-            env=(
-                {
-                    **os.environ,
-                    "TMPDIR": str(directory),
-                    "TMP": str(directory),
-                    "TEMP": str(directory),
-                }
-                if directory is not None
-                else None
-            ),
+            env=environment,
             on_tree_retired=(lambda: retired.append(True))
             if directory is not None
             else None,
@@ -186,6 +234,10 @@ def _capture(
         if directory is not None and len(retired) != len(started):
             raise RuntimeError("whole-tree retirement was not established")
         if code != 0:
+            if parameter_file is not None:
+                output.seek(0)
+                errors.seek(0)
+                raise _RoutedFailure((output.read(32768) + errors.read(32768))[:65536])
             raise ValueError(f"supervised command failed: {code}")
         output.seek(0)
         return output.read(MAX_OUTPUT + 1)
@@ -195,8 +247,19 @@ def _callback(
     policy: dict[str, Any], root: Path, expected: bytes
 ) -> Callable[[bytes, Claim], bytes]:
     def execute(payload: bytes, claim: Claim) -> bytes:
+        parameters: bytes | None = None
         if payload != expected:
-            raise ValueError("queued target binding differs")
+            envelope = fields(
+                json.loads(payload, object_pairs_hook=pairs),
+                {"schema", "binding", "parameters"},
+            )
+            if (
+                envelope["schema"] != "dispatch-routed-v1"
+                or envelope["binding"].encode() != expected
+                or not isinstance(envelope["parameters"], str)
+            ):
+                raise ValueError("queued target binding differs")
+            parameters = base64.b64decode(envelope["parameters"], validate=True)
         own = _scratch_capable()
         fallback: tempfile.TemporaryDirectory[str] | None = None
         record: Path | None = None
@@ -208,7 +271,19 @@ def _callback(
         retired: list[bool] = []
         started: list[bool] = []
         capture_dir = directory if own else None
+        failure: _RoutedFailure | None = None
         try:
+            parameter_file = None
+            parameter_identity: tuple[int, int] | None = None
+            if parameters is not None:
+                parameter_fd, parameter_name = tempfile.mkstemp(
+                    prefix="parameters-", dir=directory
+                )
+                parameter_file = Path(parameter_name)
+                with os.fdopen(parameter_fd, "wb") as stream:
+                    stream.write(parameters)
+                    info = os.fstat(stream.fileno())
+                    parameter_identity = (info.st_dev, info.st_ino)
             deadline = time.monotonic() + policy["timeout"]
             output = _capture(
                 policy["argv"],
@@ -217,7 +292,9 @@ def _callback(
                 capture_dir,
                 retired,
                 started,
+                parameter_file,
             )
+            _check_optional_parameters(parameter_file, parameters, parameter_identity)
             fd, name = tempfile.mkstemp(prefix="output-", dir=directory)
             source = Path(name)
             with os.fdopen(fd, "wb") as stream:
@@ -227,16 +304,30 @@ def _callback(
                 for value in policy["validator"]
             )
             receipt = _capture(
-                validator, Path(policy["cwd"]), deadline, capture_dir, retired, started
+                validator,
+                Path(policy["cwd"]),
+                deadline,
+                capture_dir,
+                retired,
+                started,
+                parameter_file,
             )
+            _check_optional_parameters(parameter_file, parameters, parameter_identity)
             if not receipt or len(receipt) > MAX_OUTPUT:
                 raise ValueError("validator produced no bounded receipt")
             return receipt
+        except _RoutedFailure as error:
+            failure = error
+            raise
         finally:
             if fallback is not None:
                 fallback.cleanup()
             elif record is not None and started and len(retired) == len(started):
                 scratch.retire(root, claim, directory, record)
+                if failure is not None:
+                    raise RetiredFailure(
+                        "execution_nonzero", failure.output
+                    ) from failure
 
     return execute
 
@@ -334,6 +425,134 @@ def enqueue_bound(
     return task
 
 
+def routed_caps(config_path: Path, target: str) -> tuple[int, int, int, int]:
+    """Return the exact configured lane charges and timeout without queuing."""
+    config = _read_config(config_path)
+    if target not in config["targets"]:
+        raise ValueError("unknown target")
+    policy = _target(config["targets"][target])
+    resource: Resources = policy["resources"]
+    return resource.cpu, resource.memory, resource.disk, policy["timeout"]
+
+
+def enqueue_routed(
+    config_path: Path, target: str, binding: str, task: str, parameters: bytes
+) -> str:
+    """Persist a prevalidated routed payload under the exact local policy."""
+    worker, targets = _configured(config_path)
+    if target not in targets:
+        raise ValueError("unknown target")
+    policy, actual = targets[target]
+    if actual != binding or len(parameters) > 32000:
+        raise ValueError("routed policy mismatch or oversized parameters")
+    if re.fullmatch(r"[0-9a-f]{64}", task) is None:
+        raise ValueError("invalid routed task")
+    from . import routing
+
+    if routing.parameters(parameters) != parameters:
+        raise ValueError("noncanonical routed parameters")
+    data = fields(
+        json.loads(parameters, object_pairs_hook=pairs),
+        {"source", "tree", "pin", "bundle", "cpu", "memory", "disk", "timeout"},
+    )
+    resources = policy["resources"]
+    for key in ("cpu", "memory", "disk", "timeout"):
+        bound = policy["timeout"] if key == "timeout" else getattr(resources, key)
+        if type(data[key]) is not int or data[key] != bound:
+            raise ValueError("routed resource differs from local policy")
+    payload = json.dumps(
+        {
+            "schema": "dispatch-routed-v1",
+            "binding": binding,
+            "parameters": base64.b64encode(parameters).decode("ascii"),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    worker.enqueue(
+        task,
+        binding,
+        payload,
+        priority=policy["priority"],
+        resources=policy["resources"],
+    )
+    return task
+
+
+def routed_capacity(config_path: Path) -> tuple[int, tuple[int, int, int]]:
+    """Snapshot the same durable charges enforced by the worker admission."""
+    worker = configured_worker(config_path)
+    with database.transaction(worker.root / "dispatch.sqlite") as db:
+        rows = db.execute(
+            "SELECT resources FROM work JOIN worker_jobs USING(id) WHERE phase='running'"
+        ).fetchall()
+    used = [0, 0, 0]
+    for (raw,) in rows:
+        if not isinstance(raw, str) or not raw:
+            raise ValueError("unknown active resource charge")
+        value = fields(
+            json.loads(raw, object_pairs_hook=pairs),
+            {"cpu", "memory", "disk", "exclusive"},
+        )
+        resource = Resources(
+            value["cpu"], value["memory"], value["disk"], strings(value["exclusive"])
+        )
+        for index, number in enumerate((resource.cpu, resource.memory, resource.disk)):
+            used[index] += number
+    budget = worker.budget
+    capacity = tuple(
+        max(0, limit - amount)
+        for limit, amount in zip(
+            (budget.cpu, budget.memory, budget.disk), used, strict=True
+        )
+    )
+    return max(0, budget.max_jobs - len(rows)), (capacity[0], capacity[1], capacity[2])
+
+
+def routed_limits(config_path: Path, target: str) -> Resources:
+    """Return an authenticated local lane's fixed admission charge."""
+    _, targets = _configured(config_path)
+    if target not in targets:
+        raise ValueError("unknown target")
+    return cast(Resources, targets[target][0]["resources"])
+
+
+def routed_fits(config_path: Path, target: str) -> bool:
+    """Check fixed local lane charge against the current durable claims."""
+    worker, targets = _configured(config_path)
+    if target not in targets:
+        raise ValueError("unknown target")
+    wanted: Resources = targets[target][0]["resources"]
+    with database.transaction(worker.root / "dispatch.sqlite") as db:
+        rows = db.execute(
+            "SELECT resources FROM work JOIN worker_jobs USING(id) WHERE phase='running'"
+        ).fetchall()
+    if len(rows) >= worker.budget.max_jobs:
+        return False
+    active: list[Resources] = []
+    for (raw,) in rows:
+        if not isinstance(raw, str) or not raw:
+            raise ValueError("unknown active resource charge")
+        value = fields(
+            json.loads(raw, object_pairs_hook=pairs),
+            {"cpu", "memory", "disk", "exclusive"},
+        )
+        active.append(
+            Resources(
+                value["cpu"],
+                value["memory"],
+                value["disk"],
+                strings(value["exclusive"]),
+            )
+        )
+    return (
+        sum(x.cpu for x in active) + wanted.cpu <= worker.budget.cpu
+        and sum(x.memory for x in active) + wanted.memory <= worker.budget.memory
+        and sum(x.disk for x in active) + wanted.disk <= worker.budget.disk
+        and not any(set(x.exclusive) & set(wanted.exclusive) for x in active)
+    )
+
+
 def serve_worker(config_path: Path, *, idle_seconds: float = 0.25) -> None:
     """Run a main-thread worker until TERM/INT, retaining uncertain claims."""
     if not 0 < idle_seconds <= 5:
@@ -373,6 +592,8 @@ def main() -> None:
     modes.add_argument("--once", action="store_true")
     modes.add_argument("--serve", action="store_true")
     sub.add_parser("receive")
+    route = sub.add_parser("route")
+    route.add_argument("--task", required=True)
     args = parser.parse_args()
     if args.action == "submit":
         argv = args.argv[1:] if args.argv and args.argv[0] == "--" else args.argv
@@ -397,6 +618,9 @@ def main() -> None:
         else:
             claim = start_worker(args.config).run_once()
             print(json.dumps({"task": claim.task if claim else None}))
+    elif args.action == "route":
+        approval = importlib.import_module(f"{__package__}.approval")
+        print(json.dumps({"task": approval.submit(args.config, args.task)}))
     else:
         receiver = importlib.import_module(f"{__package__}.receiver")
         receiver.serve(args.config)
