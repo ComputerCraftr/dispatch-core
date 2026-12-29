@@ -23,7 +23,7 @@ def fingerprint(value: object) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
-def _inputs(value: object) -> dict[str, str]:
+def contract_inputs(value: object) -> dict[str, str]:
     if not isinstance(value, dict):
         raise ValueError("expected named inputs")
     result: dict[str, str] = {}
@@ -139,7 +139,7 @@ def capability_digest(
     """Bind command shapes, workspace identity and actual installed implementations."""
     if project.resolve(strict=True) != project or not project.is_dir():
         raise ValueError("noncanonical project path")
-    return _capability_fingerprint(
+    return capability_fingerprint(
         templates,
         hashlib.sha256(str(project).encode()).hexdigest(),
         _binary_digest(runtime),
@@ -147,7 +147,7 @@ def capability_digest(
     )
 
 
-def _capability_fingerprint(
+def capability_fingerprint(
     templates: Mapping[str, object],
     project: str,
     runtime: str,
@@ -167,7 +167,7 @@ def _has_field(value: object, key: str) -> bool:
     return isinstance(value, dict) and key in value
 
 
-def _renew_contract(value: object, *, executor: bool) -> dict[str, Any]:
+def renewal_contract(value: object, *, executor: bool) -> dict[str, Any]:
     keys = {
         "schema",
         "lane",
@@ -205,7 +205,7 @@ def _renew_contract(value: object, *, executor: bool) -> dict[str, Any]:
         )
     ):
         raise ValueError("invalid renewal contract")
-    _inputs(data["inputs"])
+    contract_inputs(data["inputs"])
     caps = fields(data["caps"], {"cpu", "memory", "disk", "timeout"})
     if (
         any(type(v) is not int or not 0 < v < 2**63 for v in caps.values())
@@ -217,7 +217,9 @@ def _renew_contract(value: object, *, executor: bool) -> dict[str, Any]:
 
 
 def _check_templates(
-    templates: dict[str, Any], old_inputs: dict[str, str], new_inputs: dict[str, str]
+    templates: dict[str, Any],
+    old_inputs: dict[str, str],
+    new_inputs: dict[str, str],
 ) -> None:
     packages: set[str] = set()
     for template in templates.values():
@@ -248,13 +250,13 @@ def verify_renewal(
     previous: dict[str, Any], policy: dict[str, Any], report: dict[str, Any], peer: str
 ) -> dict[str, Any]:
     """Verify a trusted fresh report against an explicitly preapproved renewal."""
-    old = _renew_contract(previous, executor=True)
+    old = renewal_contract(previous, executor=True)
     rules = fields(
         policy,
         {"peer", "previous_package", "package", "release", "templates", "contract"},
     )
     measured = fields(report, {"peer", "release", "project", "runtime", "package"})
-    new = _renew_contract(rules["contract"], executor=False)
+    new = renewal_contract(rules["contract"], executor=False)
     hashes = [
         peer,
         rules["peer"],
@@ -300,18 +302,25 @@ def verify_renewal(
         "attachment"
     ):
         raise ValueError("renewal attachment downgrade")
-    old_inputs, new_inputs = _inputs(old["inputs"]), _inputs(new["inputs"])
+    old_inputs, new_inputs = (
+        contract_inputs(old["inputs"]),
+        contract_inputs(new["inputs"]),
+    )
     if (
         not {"origin", "anchor", "selection"} <= old_inputs.keys()
         or old_inputs.keys() != new_inputs.keys()
-        or any(old_inputs[k] != new_inputs[k] for k in old_inputs if k != "selection")
+        or any(
+            old_inputs[k] != new_inputs[k]
+            for k in old_inputs
+            if k != "selection"
+        )
     ):
         raise ValueError("renewal inputs changed")
     templates = fields(rules["templates"], {"argv", "validator"})
     _check_templates(templates, old_inputs, new_inputs)
 
     def identity(package: str) -> str:
-        return _capability_fingerprint(
+        return capability_fingerprint(
             templates,
             measured["project"],
             measured["runtime"],
@@ -346,7 +355,7 @@ def resolve(lane: str, value: object, *, producer: bool) -> dict[str, Any]:
         != contract[role]
     ):
         raise ValueError("wrong local capability implementation")
-    values = _inputs(contract["inputs"])
+    values = contract_inputs(contract["inputs"])
     for key in ("runtime", "project"):
         path = Path(local[key])
         if not path.is_absolute() or ".." in path.parts:

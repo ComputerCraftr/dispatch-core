@@ -180,7 +180,9 @@ def exclusive(settings: Settings) -> Generator[None]:
         os.close(fd)
 
 
-def require_drained_lane(config: Path, lane: str) -> None:
+def require_drained_lane(
+    config: Path, lane: str, *, legacy_binding: str | None = None
+) -> None:
     """Check the old binding while the operator keeps all worker admissions stopped.
 
     The poller lock excludes other pollers only. It does not fence standalone
@@ -198,15 +200,23 @@ def require_drained_lane(config: Path, lane: str) -> None:
     target = cast(dict[str, object], local)
     binding = target.get("contract_sha256")
     contract_path = target.get("contract")
-    if (
-        not isinstance(binding, str)
-        or not re.fullmatch("[0-9a-f]{64}", binding)
-        or not isinstance(contract_path, str)
-    ):
-        raise ValueError("invalid lane authority")
-    contract = setup.private_json(Path(contract_path))
-    if contract.get("lane") != lane or workloads.fingerprint(contract) != binding:
-        raise ValueError("lane authority changed")
+    if binding is None and legacy_binding is not None:
+        if not re.fullmatch("[0-9a-f]{64}", legacy_binding):
+            raise ValueError("invalid legacy lane authority")
+        from . import legacy_migration
+
+        legacy_migration.inspect(lane, target, legacy_binding)
+        binding = legacy_binding
+    else:
+        if (
+            not isinstance(binding, str)
+            or not re.fullmatch("[0-9a-f]{64}", binding)
+            or not isinstance(contract_path, str)
+        ):
+            raise ValueError("invalid lane authority")
+        contract = setup.private_json(Path(contract_path))
+        if contract.get("lane") != lane or workloads.fingerprint(contract) != binding:
+            raise ValueError("lane authority changed")
     if not isinstance(settings["root"], str):
         raise ValueError("invalid worker path")
     root = Path(settings["root"])
@@ -701,17 +711,39 @@ def reconcile_only(config: Path) -> dict[str, int]:
     return counts
 
 
+def migrate_lane(config: Path, lane: str) -> None:
+    """Perform only an operator-enabled initial migration while poller is stopped."""
+    from . import renewal
+
+    settings = read_settings(config)
+    migrations = setup.private_json(config).get("legacy_migrate_lanes", {})
+    if not isinstance(migrations, dict) or lane not in settings.lanes:
+        raise ValueError("invalid legacy migration lanes")
+    binding = migrations.get(lane)
+    if not isinstance(binding, str) or re.fullmatch("[0-9a-f]{64}", binding) is None:
+        raise ValueError("legacy migration not approved")
+    with exclusive(settings):
+        journal = settings.spool / "poller.sqlite"
+        if any(item.lane == lane for item in pending(journal)):
+            raise ValueError("pending offers block capability switch")
+        require_drained_lane(settings.worker_config, lane, legacy_binding=binding)
+        renewal.migrate_legacy(config, lane, binding)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--lease-fd", type=int)
     options = parser.add_mutually_exclusive_group()
     options.add_argument("--run-one")
+    options.add_argument("--migrate-lane")
     options.add_argument("--reconcile-only", action="store_true")
     args = parser.parse_args()
     if args.lease_fd is not None and args.run_one is None:
         raise ValueError("lease channel requires a single child")
-    if args.reconcile_only:
+    if args.migrate_lane is not None:
+        migrate_lane(args.config, args.migrate_lane)
+    elif args.reconcile_only:
         print(json.dumps(reconcile_only(args.config), sort_keys=True))
     elif args.run_one is None:
         serve(args.config)

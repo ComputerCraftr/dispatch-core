@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any, cast
 
-from . import database, routing, sender, setup, transport, workloads
+from . import database, legacy_migration, routing, sender, setup, transport, workloads
 from .fields import fields, pairs
 
 HELLO = b"dispatch-capability-challenge-v1:"
@@ -85,6 +85,71 @@ def _record(
             )
 
 
+def _accept_legacy(
+    journal: Path,
+    peer: str,
+    lane: str,
+    authority: Path,
+    trusted: dict[str, Any],
+    previous: dict[str, Any],
+    policy: dict[str, Any],
+    value: object,
+) -> bytes:
+    report = fields(
+        value,
+        {
+            "peer",
+            "release",
+            "project",
+            "runtime",
+            "package",
+            "legacy",
+            "registered_project",
+            "registered_lane",
+            "registered_binding",
+        },
+    )
+    legacy_migration.inspect_producer(
+        previous,
+        lane,
+        policy["old_binding"],
+        policy["old_producer_sha256"],
+        policy["contract"],
+    )
+    producer = setup.private_json(Path(str(trusted["producer"])))
+    with database.transaction(journal) as db:
+        row = db.execute(
+            "SELECT peer,lane,revision,binding,measurement FROM registrations WHERE peer=? AND lane=?",
+            (peer, policy["registered_lane"]),
+        ).fetchone()
+        contract = legacy_migration.verify(
+            lane, report["legacy"], report, policy, row, peer
+        )
+        fresh = _materialize(producer, contract, producer=True)
+        raw = routing.encode(contract)
+        if len(raw) > 8160:
+            raise ValueError("oversized registration reply")
+        target_row = db.execute(
+            "SELECT revision,binding,measurement FROM registrations WHERE peer=? AND lane=?",
+            (peer, lane),
+        ).fetchone()
+        desired = (
+            contract["revision"],
+            workloads.fingerprint(contract),
+            workloads.fingerprint(report),
+        )
+        if target_row and target_row != desired and target_row[0] >= desired[0]:
+            raise ValueError("stale or conflicting registration")
+        if target_row != desired:
+            db.execute(
+                "INSERT OR REPLACE INTO registrations VALUES(?,?,?,?,?)",
+                (peer, lane, *desired),
+            )
+    _pin(authority.with_suffix(".accepted"), routing.encode(fresh))
+    _activate(Path(str(trusted["active"])), previous, fresh)
+    return raw
+
+
 def handler(
     journal: Path, peer: str, key: bytes, lane: str, authority: Path
 ) -> transport.Handler:
@@ -92,10 +157,15 @@ def handler(
     routing.lanes([lane])
     trusted = setup.private_json(authority)
     previous = setup.private_json(Path(str(trusted["previous"])))
-    policy = fields(
-        trusted["policy"],
-        {"peer", "previous_package", "package", "release", "templates", "contract"},
-    )
+    policy = trusted["policy"]
+    if not isinstance(policy, dict):
+        raise ValueError("invalid renewal policy")
+    legacy = policy.get("schema") == "dispatch-legacy-source-migration-v1"
+    if not legacy:
+        policy = fields(
+            policy,
+            {"peer", "previous_package", "package", "release", "templates", "contract"},
+        )
     if (
         previous["lane"] != lane
         or peer != policy["peer"]
@@ -126,20 +196,32 @@ def handler(
                 or time.monotonic() >= pending[1]
             ):
                 raise ValueError("stale registration")
-            report = fields(
-                data["report"], {"peer", "release", "project", "runtime", "package"}
-            )
-            contract = workloads.verify_renewal(previous, policy, report, peer)
-            producer = setup.private_json(Path(str(trusted["producer"])))
-            if producer["contract_sha256"] != workloads.fingerprint(previous):
-                raise ValueError("unbound producer")
-            fresh = _materialize(producer, contract, producer=True)
-            raw = routing.encode(contract)
-            if len(raw) > 8160:
-                raise ValueError("oversized registration reply")
-            _record(journal, peer, contract, report)
-            _pin(authority.with_suffix(".accepted"), routing.encode(fresh))
-            _activate(Path(str(trusted["active"])), producer, fresh)
+            if legacy:
+                raw = _accept_legacy(
+                    journal,
+                    peer,
+                    lane,
+                    authority,
+                    trusted,
+                    previous,
+                    policy,
+                    data["report"],
+                )
+            else:
+                report = fields(
+                    data["report"], {"peer", "release", "project", "runtime", "package"}
+                )
+                contract = workloads.verify_renewal(previous, policy, report, peer)
+                producer = setup.private_json(Path(str(trusted["producer"])))
+                if producer["contract_sha256"] != workloads.fingerprint(previous):
+                    raise ValueError("unbound producer")
+                fresh = _materialize(producer, contract, producer=True)
+                raw = routing.encode(contract)
+                if len(raw) > 8160:
+                    raise ValueError("oversized registration reply")
+                _record(journal, peer, contract, report)
+                _pin(authority.with_suffix(".accepted"), routing.encode(fresh))
+                _activate(Path(str(trusted["active"])), producer, fresh)
         return transport.Reply(hmac.digest(key, packet + raw, "sha256") + raw)
 
     return serve
@@ -224,6 +306,107 @@ def renew(config: Path, lane: str) -> None:
     ):
         raise ValueError("wrong renewal authority")
     targets[lane] = _materialize(local, contract, producer=False)
+    if routing.encode(setup.private_json(worker)) != before:
+        raise ValueError("worker settings changed")
+    _publish(worker, routing.encode(data))
+
+
+def migrate_legacy(config: Path, lane: str, binding: str) -> None:
+    """Provision one explicitly approved legacy connectivity lane while drained."""
+    cfg = setup.private_json(config)
+    if lane not in routing.lanes(cfg["lanes"]):
+        raise ValueError("unapproved migration lane")
+    worker = Path(str(cfg["worker_config"]))
+    data = setup.private_json(worker)
+    before = routing.encode(data)
+    targets = data["targets"]
+    if not isinstance(targets, dict) or lane not in targets:
+        raise ValueError("missing migration target")
+    local = cast(dict[str, object], targets)[lane]
+    if isinstance(local, dict) and "contract" in local:
+        workloads.resolve(lane, local, producer=False)
+        return
+    old, _, templates = legacy_migration.inspect(lane, local, binding)
+    project = Path(old["cwd"])
+    if project.resolve(strict=True) != project or not project.is_dir():
+        raise ValueError("noncanonical migration project")
+    directory_value = cfg.get("legacy_contract_dir")
+    if not isinstance(directory_value, str):
+        raise ValueError("missing private migration contract directory")
+    directory = Path(directory_value)
+    info = directory.lstat()
+    if (
+        not directory.is_absolute()
+        or directory.resolve(strict=True) != directory
+        or not directory.is_dir()
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+    ):
+        raise ValueError("invalid migration contract directory")
+    registrations = cfg.get("legacy_registration_lanes")
+    if not isinstance(registrations, dict) or not isinstance(
+        registrations.get(lane), str
+    ):
+        raise ValueError("missing existing installation lane")
+    registered_lane = registrations[lane]
+    if registered_lane == lane or registered_lane not in targets:
+        raise ValueError("invalid existing installation lane")
+    registered = cast(dict[str, object], targets)[registered_lane]
+    if not isinstance(registered, dict):
+        raise ValueError("missing existing installed target")
+    workloads.resolve(registered_lane, registered, producer=False)
+    for field in ("argv", "validator"):
+        command = registered.get(field)
+        if (
+            not isinstance(command, list)
+            or len(command) < 4
+            or command[1:3] != ["-IB", "-m"]
+            or not isinstance(command[3], str)
+            or not command[3].startswith("verified_tooling.")
+        ):
+            raise ValueError("existing lane uses a different package")
+    if registered.get("runtime") != sys.executable or not isinstance(
+        registered.get("project"), str
+    ):
+        raise ValueError("existing lane uses a different installation")
+    report = dict(
+        peer=cfg["local_pin"],
+        release=workloads.installed_digest("dispatch_core"),
+        registered_lane=registered_lane,
+        registered_binding=registered["contract_sha256"],
+        registered_project=routing.digest(registered["project"].encode()),
+        project=routing.digest(str(project).encode()),
+        runtime=routing.digest(Path(sys.executable).read_bytes()),
+        package=workloads.installed_digest("verified_tooling"),
+        legacy=old,
+    )
+    contract = _exchange(config, lane, report)
+    # The authenticated broker checked the actual registration in its journal.
+    # Independently recheck the returned contract against the local old target.
+    shell = {
+        key: contract[key]
+        for key in (
+            "schema",
+            "lane",
+            "revision",
+            "capability",
+            "inputs",
+            "caps",
+            "producer",
+        )
+    }
+    if legacy_migration.derive_contract(lane, old, binding, report, shell) != contract:
+        raise ValueError("broker changed migration contract")
+    new = dict(
+        contract=str(directory / "migration.json"),
+        contract_sha256="0" * 64,
+        capability=contract["capability"],
+        project=str(project),
+        runtime=sys.executable,
+        executable_sha256=report["runtime"],
+        **templates,
+    )
+    targets[lane] = _materialize(new, contract, producer=False)
     if routing.encode(setup.private_json(worker)) != before:
         raise ValueError("worker settings changed")
     _publish(worker, routing.encode(data))
