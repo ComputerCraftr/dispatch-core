@@ -4,13 +4,14 @@
 import hmac
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+from lease_fixture import monitored_worker
 
 from dispatch_core import approval, cli, database, notifications, routing, setup
 from dispatch_core.worker import RetiredFailure
@@ -195,7 +196,7 @@ class Routes(unittest.TestCase):
         )
         self.bindings = {lane: cli.target_binding(config, lane) for lane in self.lanes}
         items = [self.submit(lane) for lane in self.lanes]
-        worker = cli.start_worker(config)
+        worker = monitored_worker(self, config)
         for lane, item, phase in zip(
             self.lanes, items, ("failed", "qualified"), strict=True
         ):
@@ -203,20 +204,12 @@ class Routes(unittest.TestCase):
             cli.enqueue_routed(
                 config, lane, offer.binding, offer.task, offer.parameters
             )
-            result = subprocess.check_output(
-                [
-                    sys.executable,
-                    "-B",
-                    "-m",
-                    "dispatch_core.cli",
-                    "--config",
-                    str(config),
-                    "worker",
-                    "--once",
-                ],
-                timeout=15,
-            )
-            self.assertEqual(json.loads(result), {"task": offer.task})
+            with self.assertRaisesRegex(ValueError, "monitored lease"):
+                cli.start_worker(config).run_once(expected_task=offer.task)
+            self.assertEqual(worker.result(offer.task), ("queued", None))
+            claim = worker.run_once(expected_task=offer.task)
+            assert claim is not None
+            self.assertEqual(claim.task, offer.task)
             actual, payload = worker.result(offer.task)
             self.assertEqual(actual, phase)
             assert payload is not None

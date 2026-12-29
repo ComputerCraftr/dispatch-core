@@ -143,7 +143,13 @@ class Worker:
     """One private durable queue sharing an immutable budget across processes."""
 
     def __init__(
-        self, root: Path, callbacks: dict[str, Callback], *, budget: Budget = Budget()
+        self,
+        root: Path,
+        callbacks: dict[str, Callback],
+        *,
+        budget: Budget = Budget(),
+        lease_check: Callable[[], None] | None = None,
+        lease_commit_check: Callable[[], None] | None = None,
     ):
         self.root = root.absolute()
         info = self.root.lstat()
@@ -160,6 +166,8 @@ class Worker:
         ):
             raise ValueError("invalid callback registry")
         self.callbacks = dict(callbacks)
+        self.lease_check = lease_check
+        self.lease_commit_check = lease_commit_check
         self.identity = (info.st_dev, info.st_ino)
         self.budget = budget
         with self._db() as db:
@@ -280,14 +288,18 @@ class Worker:
                 return None
             used = [_decode_resources(row[0]) for row in active]
             rows = db.execute(
-                "SELECT work.id,callback,input,epoch,resources FROM work JOIN worker_jobs USING(id) WHERE phase='queued' ORDER BY priority DESC,seq ASC"
+                "SELECT work.id,callback,input,epoch,resources,route_phase FROM work JOIN worker_jobs USING(id) WHERE phase='queued' ORDER BY priority DESC,seq ASC"
             ).fetchall()
-            for task, callback, payload, epoch, raw in rows:
+            for task, callback, payload, epoch, raw, route_phase in rows:
                 needed = _decode_resources(raw)
                 if not _fits(self.budget, used, needed):
                     continue
                 if expected_task is not None and task != expected_task:
                     return None
+                if route_phase is not None and (
+                    self.lease_check is None or self.lease_commit_check is None
+                ):
+                    raise ValueError("routed work requires a monitored lease")
                 if callback not in self.callbacks:
                     raise ValueError("queued callback is not registered")
                 claim = Claim(task, epoch + 1, secrets.token_hex(24), pid, start, boot)
@@ -343,9 +355,13 @@ class Worker:
             raise ValueError("claim belongs to another process")
         if type(output) is not bytes or not 0 < len(output) <= MAX_OUTPUT:
             raise ValueError("invalid response")
+        if self.lease_check is not None:
+            self.lease_check()
         with self._db() as db:
             self._fenced(db, claim)
             lifecycle.reporting(db, claim, output)
+            if self.lease_commit_check is not None:
+                self.lease_commit_check()
             if not receipts.accept(db, claim.task, claim.nonce, "result", output):
                 raise ValueError("required result gate is incomplete")
 

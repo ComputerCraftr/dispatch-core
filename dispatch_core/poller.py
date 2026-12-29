@@ -15,13 +15,14 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from . import cli, database, routing, sender, setup
+from . import cli, database, lease_guard, routing, sender, setup
 from .worker import Worker
 
 
@@ -138,7 +139,9 @@ def _done(path: Path, offer: routing.Offer) -> None:
             raise ValueError("offer journal changed")
 
 
-def _child(config: Path, task: str) -> None:
+def _child(config: Path, task: str, lease_fd: int) -> None:
+    guard = lease_guard.Guard(lease_fd)
+    guard.check()
     settings = read_settings(config)
     offers = [
         item for item in pending(settings.spool / "poller.sqlite") if item.task == task
@@ -150,7 +153,12 @@ def _child(config: Path, task: str) -> None:
     except (OSError, ValueError):
         return
     if state == "active":
-        cli.start_worker(settings.worker_config).run_once(expected_task=task)
+        guard.check()
+        cli.start_worker(
+            settings.worker_config,
+            lease_check=guard.check,
+            lease_commit_check=guard.current,
+        ).run_once(expected_task=task)
 
 
 @contextmanager
@@ -313,6 +321,34 @@ def heartbeat_once(
     return str(claim[1])
 
 
+def _heartbeat_step(
+    config: Path,
+    settings: Settings,
+    journal: Path,
+    worker: Worker,
+    offer: routing.Offer,
+    child: subprocess.Popen[bytes],
+    nonce: str | None,
+    writer: int | None,
+) -> tuple[bool, str | None]:
+    seen = heartbeat_once(config, settings, journal, worker, offer, child, nonce)
+    if seen is None:
+        return True, nonce
+    if writer is not None:
+        state, deadline = lease_guard.request_deadline(config, offer)
+        if state != "active":
+            return False, seen
+        lease_guard.publish(writer, deadline)
+    return True, seen
+
+
+def _authenticated_expiry(config: Path, offer: routing.Offer) -> bool:
+    try:
+        return lease_guard.request_deadline(config, offer)[0] == "expired"
+    except (OSError, ValueError):
+        return False
+
+
 def heartbeat_loop(
     config: Path,
     settings: Settings,
@@ -322,27 +358,34 @@ def heartbeat_loop(
     child: subprocess.Popen[bytes],
     stop: threading.Event,
     fatal: threading.Event,
+    writer: int | None = None,
 ) -> None:
     nonce: str | None = None
-    while not stop.wait(5):
-        if child.poll() is not None:
-            return
-        try:
-            seen = heartbeat_once(
-                config, settings, journal, worker, offer, child, nonce
-            )
-            if seen is not None:
-                nonce = seen
-        except OSError:
-            continue
-        except ValueError as error:
-            if str(error) == "truncated receipt":
+    try:
+        while not stop.wait(5):
+            if child.poll() is not None:
+                return
+            try:
+                keep, nonce = _heartbeat_step(
+                    config, settings, journal, worker, offer, child, nonce, writer
+                )
+                if not keep:
+                    return
+            except OSError:
                 continue
-            fatal.set()
-            return
-        except Exception:
-            fatal.set()
-            return
+            except ValueError as error:
+                if str(error) == "truncated receipt":
+                    continue
+                if writer is not None and _authenticated_expiry(config, offer):
+                    return
+                fatal.set()
+                return
+            except Exception:
+                fatal.set()
+                return
+    finally:
+        if writer is not None:
+            os.close(writer)
 
 
 def reconcile_expired(
@@ -370,7 +413,12 @@ def reconcile_expired(
             if output is None:
                 return False
             worker.acknowledge_delivery(
-                offer.task, phase, output, hashlib.sha256(ack).hexdigest()
+                offer.task,
+                phase,
+                output,
+                hashlib.sha256(
+                    routing.EXPIRY + routing.encode_offer(offer)
+                ).hexdigest(),
             )
         else:
             return False
@@ -411,7 +459,13 @@ def run_offers(
         if phase not in {"queued", "running", "qualified", "failed"}:
             raise ValueError("held routed task requires review")
         try:
+            lease_started = time.monotonic_ns()
             state, ack = routing.lease_status(config, offer)
+            deadline = (
+                lease_guard.deadline_from_verified(ack, lease_started)
+                if state == "active"
+                else 0
+            )
         except (OSError, ValueError):
             continue
         if state == "expired":
@@ -423,18 +477,30 @@ def run_offers(
             and cli.routed_fits(settings.worker_config, offer.lane)
             and _free_slots(settings, worker, children) > 0
         ):
-            children[offer.task] = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-IBu",
-                    "-m",
-                    "dispatch_core.poller",
-                    "--config",
-                    str(config),
-                    "--run-one",
-                    offer.task,
-                ]
-            )
+            reader, writer = os.pipe()
+            try:
+                os.set_blocking(writer, False)
+                lease_guard.publish(writer, deadline)
+                children[offer.task] = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-IBu",
+                        "-m",
+                        "dispatch_core.poller",
+                        "--config",
+                        str(config),
+                        "--run-one",
+                        offer.task,
+                        "--lease-fd",
+                        str(reader),
+                    ],
+                    pass_fds=(reader,),
+                )
+            except BaseException:
+                os.close(writer)
+                raise
+            finally:
+                os.close(reader)
             stop = threading.Event()
             thread = threading.Thread(
                 target=heartbeat_loop,
@@ -447,6 +513,7 @@ def run_offers(
                     children[offer.task],
                     stop,
                     fatal,
+                    writer,
                 ),
             )
             beats[offer.task] = (stop, thread)
@@ -541,10 +608,13 @@ def reconcile_only(config: Path) -> dict[str, int]:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--lease-fd", type=int)
     options = parser.add_mutually_exclusive_group()
     options.add_argument("--run-one")
     options.add_argument("--reconcile-only", action="store_true")
     args = parser.parse_args()
+    if args.lease_fd is not None and args.run_one is None:
+        raise ValueError("lease channel requires a single child")
     if args.reconcile_only:
         print(json.dumps(reconcile_only(args.config), sort_keys=True))
     elif args.run_one is None:
@@ -554,7 +624,9 @@ def main() -> None:
             c not in "0123456789abcdef" for c in args.run_one
         ):
             raise ValueError("invalid task identity")
-        _child(args.config, args.run_one)
+        if args.lease_fd is None:
+            raise ValueError("single routed child requires a lease channel")
+        _child(args.config, args.run_one, args.lease_fd)
 
 
 if __name__ == "__main__":

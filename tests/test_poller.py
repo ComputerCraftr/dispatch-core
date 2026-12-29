@@ -10,6 +10,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from lease_fixture import monitored_worker
+
 from dispatch_core import cli, poller, routing, sender
 from dispatch_core.worker import Worker
 
@@ -111,7 +113,7 @@ class PollerTests(unittest.TestCase):
         from dispatch_core import database
 
         offer = self.offer
-        worker = cli.configured_worker(self.worker_config)
+        worker = monitored_worker(self, self.worker_config)
         spool = self.root / "spool"
         spool.mkdir(mode=0o700)
         cfg = self.root / "sender.json"

@@ -192,6 +192,7 @@ def _capture(
     retired: list[bool],
     started: list[bool],
     parameter_file: Path | None = None,
+    lease_check: Callable[[], None] | None = None,
 ) -> bytes:
     environment = os.environ.copy()
     if directory is not None:
@@ -218,6 +219,8 @@ def _capture(
     ):
 
         def check() -> None:
+            if lease_check is not None:
+                lease_check()
             if _service_stop.is_set():
                 raise InterruptedError("worker stop requested")
             if any(
@@ -265,7 +268,11 @@ def _capture(
 
 
 def _callback(
-    policy: dict[str, Any], root: Path, expected: bytes
+    policy: dict[str, Any],
+    root: Path,
+    expected: bytes,
+    lease_check: Callable[[], None] | None = None,
+    lease_commit_check: Callable[[], None] | None = None,
 ) -> Callable[[bytes, Claim], bytes]:
     def execute(payload: bytes, claim: Claim) -> bytes:
         parameters: bytes | None = None
@@ -281,6 +288,8 @@ def _callback(
             ):
                 raise ValueError("queued target binding differs")
             parameters = base64.b64decode(envelope["parameters"], validate=True)
+            if lease_check is None or lease_commit_check is None:
+                raise ValueError("routed work requires a monitored lease")
         own = _scratch_capable()
         fallback: tempfile.TemporaryDirectory[str] | None = None
         record: Path | None = None
@@ -316,6 +325,7 @@ def _callback(
                 retired,
                 started,
                 parameter_file,
+                lease_check,
             )
             _check_optional_parameters(parameter_file, parameters, parameter_identity)
             fd, name = tempfile.mkstemp(prefix="output-", dir=directory)
@@ -334,6 +344,7 @@ def _callback(
                 retired,
                 started,
                 parameter_file,
+                lease_check,
             )
             _check_optional_parameters(parameter_file, parameters, parameter_identity)
             if not receipt or len(receipt) > MAX_OUTPUT:
@@ -369,6 +380,8 @@ def worker_journal(path: Path) -> Path:
 
 def _configured(
     config_path: Path,
+    lease_check: Callable[[], None] | None = None,
+    lease_commit_check: Callable[[], None] | None = None,
 ) -> tuple[Worker, dict[str, tuple[dict[str, Any], str]]]:
     config = _read_config(config_path)
     root = _path(config["root"])
@@ -380,8 +393,16 @@ def _configured(
         policy = _target(raw)
         binding = _binding(name, raw)
         targets[name] = (policy, binding)
-        callbacks[binding] = _callback(policy, root, binding.encode())
-    return Worker(root, callbacks, budget=_budget(config["budget"])), targets
+        callbacks[binding] = _callback(
+            policy, root, binding.encode(), lease_check, lease_commit_check
+        )
+    return Worker(
+        root,
+        callbacks,
+        budget=_budget(config["budget"]),
+        lease_check=lease_check,
+        lease_commit_check=lease_commit_check,
+    ), targets
 
 
 def configured_worker(config_path: Path) -> Worker:
@@ -389,9 +410,14 @@ def configured_worker(config_path: Path) -> Worker:
     return _configured(config_path)[0]
 
 
-def start_worker(config_path: Path) -> Worker:
+def start_worker(
+    config_path: Path,
+    *,
+    lease_check: Callable[[], None] | None = None,
+    lease_commit_check: Callable[[], None] | None = None,
+) -> Worker:
     """Resume committed cleanup before starting worker execution."""
-    worker = configured_worker(config_path)
+    worker = _configured(config_path, lease_check, lease_commit_check)[0]
     if (worker.root / "scratch-records").exists():
         scratch.sweep_verified(worker)
     return worker

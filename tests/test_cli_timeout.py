@@ -13,6 +13,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from lease_fixture import monitored_worker
+
 from dispatch_core import cli, routing
 from dispatch_core.worker import Worker
 
@@ -65,7 +67,7 @@ class TimeoutTests(unittest.TestCase):
             }
         )
         cli.enqueue_routed(config, "timeout-v1", binding, "a" * 64, params)
-        return cli.start_worker(config)
+        return monitored_worker(self, config)
 
     @unittest.skipUnless(sys.platform == "linux", "exclusive Linux tree retirement")
     def test_real_timeout_reaps_tree_and_records_retired_failure(self) -> None:
