@@ -9,7 +9,7 @@ import re
 import select
 import socket
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -123,7 +123,7 @@ class Launcher:
 
 
 @contextmanager
-def pin_launcher(pid: int, offer: routing.Offer) -> Iterator[Launcher]:
+def pin_launcher(pid: int, offer: routing.Offer) -> Generator[Launcher]:
     """Enter from the shared run_group on_spawn callback, before child reaping."""
     fd = linux_guardian.open_pidfd(pid)
     try:
@@ -201,7 +201,7 @@ class Admission:
     started_ns: int
 
     @contextmanager
-    def bind(self, conn: socket.socket) -> Iterator[Callable[[], service.Permit]]:
+    def bind(self, conn: socket.socket) -> Generator[Callable[[], service.Permit]]:
         """Before VT serve, peek the request and publish. Refresh outside the reaper."""
         request = self.policy.request(self.offer, self.scratch)
         digest = routing.digest(request)
