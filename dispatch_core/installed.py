@@ -88,6 +88,7 @@ def callbacks(
             json.dumps(
                 {
                     "schema": "dispatch-wake-v1",
+                    "continuation_config": str(headless),
                     "root": root,
                     "timeout": 180,
                     "retry_seconds": 15,
