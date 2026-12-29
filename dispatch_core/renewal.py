@@ -252,6 +252,77 @@ def _accept_stage(
     return raw
 
 
+def _registered_response(
+    journal: Path,
+    peer: str,
+    lane: str,
+    authority: Path,
+    trusted: dict[str, Any],
+    policy: dict[str, Any],
+    value: object,
+) -> bytes:
+    derived = policy.get("schema") == "dispatch-derived-stage-v1"
+    legacy = policy.get("schema") == "dispatch-legacy-source-migration-v1"
+    if derived:
+        registered_producer = setup.private_json(Path(str(trusted["producer"])))
+        previous = setup.private_json(Path(str(registered_producer["contract"])))
+    else:
+        previous = setup.private_json(Path(str(trusted["previous"])))
+    if not derived and previous["lane"] != lane:
+        raise ValueError("wrong predecessor lane")
+    if derived:
+        raw = _accept_stage(
+            journal,
+            peer,
+            lane,
+            authority,
+            trusted,
+            previous,
+            policy,
+            value,
+        )
+    elif legacy:
+        raw = _accept_legacy(
+            journal,
+            peer,
+            lane,
+            authority,
+            trusted,
+            previous,
+            policy,
+            value,
+        )
+    else:
+        report_fields = {"peer", "release", "project", "runtime", "package"}
+        legacy_templates = policy["templates"] == "authenticated-legacy-v1"
+        report = fields(
+            value,
+            report_fields | ({"templates"} if legacy_templates else set()),
+        )
+        checked_policy = policy
+        if legacy_templates:
+            templates = fields(report.pop("templates"), {"argv", "validator"})
+            if not workloads.separate_repo(
+                templates,
+                workloads.contract_inputs(previous["inputs"]),
+                local=False,
+            ):
+                raise ValueError("invalid authenticated legacy templates")
+            checked_policy = policy | {"templates": templates}
+        contract = workloads.verify_renewal(previous, checked_policy, report, peer)
+        producer = setup.private_json(Path(str(trusted["producer"])))
+        if producer["contract_sha256"] != workloads.fingerprint(previous):
+            raise ValueError("unbound producer")
+        fresh = _materialize(producer, contract, producer=True)
+        raw = routing.encode(contract)
+        if len(raw) > 8160:
+            raise ValueError("oversized registration reply")
+        _record(journal, peer, contract, report)
+        _pin(authority.with_suffix(".accepted"), routing.encode(fresh))
+        _activate(Path(str(trusted["active"])), producer, fresh)
+    return raw
+
+
 def handler(
     journal: Path, peer: str, key: bytes, lane: str, authority: Path
 ) -> transport.Handler:
@@ -297,67 +368,9 @@ def handler(
                 or time.monotonic() >= pending[1]
             ):
                 raise ValueError("stale registration")
-            if derived:
-                registered_producer = setup.private_json(Path(str(trusted["producer"])))
-                previous = setup.private_json(
-                    Path(str(registered_producer["contract"]))
-                )
-            else:
-                previous = setup.private_json(Path(str(trusted["previous"])))
-            if not derived and previous["lane"] != lane:
-                raise ValueError("wrong predecessor lane")
-            if derived:
-                raw = _accept_stage(
-                    journal,
-                    peer,
-                    lane,
-                    authority,
-                    trusted,
-                    previous,
-                    policy,
-                    data["report"],
-                )
-            elif legacy:
-                raw = _accept_legacy(
-                    journal,
-                    peer,
-                    lane,
-                    authority,
-                    trusted,
-                    previous,
-                    policy,
-                    data["report"],
-                )
-            else:
-                report_fields = {"peer", "release", "project", "runtime", "package"}
-                legacy_templates = policy["templates"] == "authenticated-legacy-v1"
-                report = fields(
-                    data["report"],
-                    report_fields | ({"templates"} if legacy_templates else set()),
-                )
-                checked_policy = policy
-                if legacy_templates:
-                    templates = fields(report.pop("templates"), {"argv", "validator"})
-                    if not workloads.separate_repo(
-                        templates,
-                        workloads.contract_inputs(previous["inputs"]),
-                        local=False,
-                    ):
-                        raise ValueError("invalid authenticated legacy templates")
-                    checked_policy = policy | {"templates": templates}
-                contract = workloads.verify_renewal(
-                    previous, checked_policy, report, peer
-                )
-                producer = setup.private_json(Path(str(trusted["producer"])))
-                if producer["contract_sha256"] != workloads.fingerprint(previous):
-                    raise ValueError("unbound producer")
-                fresh = _materialize(producer, contract, producer=True)
-                raw = routing.encode(contract)
-                if len(raw) > 8160:
-                    raise ValueError("oversized registration reply")
-                _record(journal, peer, contract, report)
-                _pin(authority.with_suffix(".accepted"), routing.encode(fresh))
-                _activate(Path(str(trusted["active"])), producer, fresh)
+            raw = _registered_response(
+                journal, peer, lane, authority, trusted, policy, data["report"]
+            )
         return transport.Reply(hmac.digest(key, packet + raw, "sha256") + raw)
 
     return serve

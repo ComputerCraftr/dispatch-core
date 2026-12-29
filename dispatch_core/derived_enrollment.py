@@ -14,6 +14,27 @@ from . import routing, workloads
 from .fields import fields, pairs
 
 
+def _selection(raw: str, caps: object) -> None:
+    selection = json.loads(raw, object_pairs_hook=pairs)
+    selection = fields(selection, {"role", "paths", "caps"})
+    if routing.encode(selection).decode() != raw or selection["caps"] != caps:
+        raise ValueError("noncanonical stage selection or caps")
+    if not isinstance(selection["role"], str) or not re.fullmatch(
+        r"[a-z][a-z0-9-]{1,63}", selection["role"]
+    ):
+        raise ValueError("invalid stage role")
+    paths = selection["paths"]
+    if not isinstance(paths, list) or any(not isinstance(p, str) for p in paths):
+        raise ValueError("invalid stage path selection")
+    selected_paths = cast(list[str], paths)
+    validate_paths(tuple(selected_paths))
+    if len(set(selected_paths)) != len(selected_paths) or any(
+        path == "verified_tooling" or path.startswith("verified_tooling/")
+        for path in selected_paths
+    ):
+        raise ValueError("invalid stage path selection")
+
+
 def derive(
     previous: dict[str, Any],
     shell: dict[str, Any],
@@ -78,27 +99,7 @@ def derive(
         for key in ("cpu", "memory", "disk", "timeout")
     ):
         raise ValueError("stage caps exceed prior registration")
-    selection = json.loads(inputs["selection"], object_pairs_hook=pairs)
-    selection = fields(selection, {"role", "paths", "caps"})
-    if (
-        routing.encode(selection).decode() != inputs["selection"]
-        or selection["caps"] != new["caps"]
-    ):
-        raise ValueError("noncanonical stage selection or caps")
-    if not isinstance(selection["role"], str) or not re.fullmatch(
-        r"[a-z][a-z0-9-]{1,63}", selection["role"]
-    ):
-        raise ValueError("invalid stage role")
-    paths = selection["paths"]
-    if not isinstance(paths, list) or any(not isinstance(p, str) for p in paths):
-        raise ValueError("invalid stage path selection")
-    selected_paths = cast(list[str], paths)
-    validate_paths(tuple(selected_paths))
-    if len(set(selected_paths)) != len(selected_paths) or any(
-        path == "verified_tooling" or path.startswith("verified_tooling/")
-        for path in selected_paths
-    ):
-        raise ValueError("invalid stage path selection")
+    _selection(inputs["selection"], new["caps"])
     _, templates = stage_templates("DISPATCH_PARAMETERS_FILE")
     executor = workloads.capability_fingerprint(
         templates,
