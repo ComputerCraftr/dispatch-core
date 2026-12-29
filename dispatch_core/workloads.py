@@ -8,6 +8,7 @@ import json
 import re
 import sys
 import sysconfig
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -122,14 +123,14 @@ def _implementation(runtime: Path, template: tuple[str, ...]) -> str:
 
 
 def capability_digest(
-    templates: dict[str, object], runtime: Path, project: Path
+    templates: Mapping[str, object], runtime: Path, project: Path
 ) -> str:
     """Bind command shapes, workspace identity and actual installed implementations."""
     if project.resolve(strict=True) != project or not project.is_dir():
         raise ValueError("noncanonical project path")
     return fingerprint(
         {
-            "commands": templates,
+            "commands": dict(templates),
             "project": hashlib.sha256(str(project).encode()).hexdigest(),
             "runtime": _binary_digest(runtime),
             "implementations": {
