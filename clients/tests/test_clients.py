@@ -15,7 +15,6 @@ import unittest
 from pathlib import Path
 from typing import ClassVar, cast
 
-from dispatch_core.host_lease import scheduler
 from dispatch_core.host_lease.platforms import supported
 from dispatch_core.host_lease.profile import JOB, PROFILE
 
@@ -80,9 +79,6 @@ class NativeSchedulerClients(unittest.TestCase):
     def test_malformed_requests_match_real_scheduler(self) -> None:
         self.assertEqual(PROFILE, "dispatch-host-profile-v1")
         self.assertEqual(JOB, "dispatch-profile-job-v1")
-        self.assertEqual(
-            getattr(scheduler, "_RECEIPT_SCHEMA"), "dispatch-scheduler-receipt-v1"
-        )
         for payload in (b"{", b'{"schema":"unsupported"}'):
             direct = subprocess.run(
                 [sys.executable, "-m", "dispatch_core.host_lease.scheduler"],
@@ -319,7 +315,9 @@ class NativeSchedulerClients(unittest.TestCase):
                         receipt: object = json.loads(stdout)
                         self.assertIsInstance(receipt, dict)
                         item = cast(dict[str, object], receipt)
-                        self.assertEqual(item.get("schema"), scheduler._RECEIPT_SCHEMA)
+                        self.assertEqual(
+                            item.get("schema"), "dispatch-scheduler-receipt-v1"
+                        )
                         self.assertEqual(item.get("status"), "passed")
                         self.assertEqual(item.get("exit_code"), 0)
                         self.assertIn(b"child-output", stderr)
