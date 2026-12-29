@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -16,6 +17,8 @@ from pathlib import Path
 from . import cli, database, receipts, sender, setup, transport
 from .fields import fields, pairs, strings
 
+HEARTBEAT = b"dispatch-heartbeat-v1:"
+LEASE_NS = 45_000_000_000
 POLL = b"dispatch-discover-v1:"
 RESULT = b"dispatch-terminal-v1:"
 
@@ -119,6 +122,93 @@ def _schema(db: sqlite3.Connection) -> None:
         "CREATE TABLE IF NOT EXISTS routes(task TEXT PRIMARY KEY REFERENCES work(id), ticket TEXT UNIQUE, lane TEXT, offer BLOB, policy TEXT, outcome TEXT, worker TEXT, claim_gen INTEGER NOT NULL DEFAULT 0)"
     )
 
+    db.execute("""CREATE TABLE IF NOT EXISTS route_leases(
+        task TEXT PRIMARY KEY REFERENCES routes(task), claim_gen INTEGER NOT NULL,
+        worker TEXT NOT NULL, deadline INTEGER NOT NULL, cutoff INTEGER NOT NULL,
+        sequence INTEGER NOT NULL DEFAULT 0, expired INTEGER NOT NULL DEFAULT 0)""")
+
+
+def expire(journal: Path) -> int:
+    """Fail expired generations atomically. Never infer process retirement or retry."""
+    with database.transaction(journal) as db:
+        _schema(db)
+        rows = db.execute(
+            """SELECT r.offer,r.worker,r.claim_gen FROM routes r
+             JOIN work w ON r.task=w.id AND r.ticket=w.generation
+             JOIN route_leases l ON l.task=r.task AND l.worker=r.worker AND l.claim_gen=r.claim_gen
+             WHERE w.phase='awaiting_remote' AND l.expired=0 AND l.deadline<=?
+             ORDER BY l.deadline LIMIT 64""",
+            (time.time_ns(),),
+        ).fetchall()
+        for raw, worker, generation in rows:
+            offer = replace(parse_offer(raw), worker=worker, claim_gen=generation)
+            output = encode(
+                dict(
+                    schema="dispatch-failure-v1",
+                    category="lease_expired",
+                    output_base64="",
+                )
+            )
+            body = encode(
+                dict(
+                    offer=json.loads(encode_offer(offer)),
+                    passed=False,
+                    output=output.hex(),
+                )
+            )
+            if not receipts.accept(db, offer.task, offer.ticket, "result", body):
+                raise ValueError("incomplete expiry")
+            db.execute("UPDATE work SET phase='failed' WHERE id=?", (offer.task,))
+            db.execute("UPDATE route_leases SET expired=1 WHERE task=?", (offer.task,))
+        return len(rows)
+
+
+def _renew(journal: Path, allowed: tuple[str, ...], peer: str, body: bytes) -> None:
+    data = fields(json.loads(body, object_pairs_hook=pairs), {"offer", "sequence"})
+    offer = parse_offer(encode(data["offer"]))
+    seq = data["sequence"]
+    if (
+        offer.worker != peer
+        or offer.lane not in allowed
+        or type(seq) is not int
+        or not 0 < seq < 2**63
+    ):
+        raise ValueError("invalid heartbeat")
+    with database.transaction(journal) as db:
+        now = time.time_ns()
+        changed = db.execute(
+            """UPDATE route_leases SET deadline=min(cutoff,?),sequence=?
+          WHERE task=? AND worker=? AND claim_gen=? AND expired=0 AND deadline>? AND sequence<?
+          AND EXISTS(SELECT 1 FROM routes r JOIN work w ON r.task=w.id AND r.ticket=w.generation
+          WHERE r.task=route_leases.task AND r.worker=route_leases.worker AND r.claim_gen=route_leases.claim_gen
+          AND w.phase='awaiting_remote' AND r.offer=?)""",
+            (
+                now + LEASE_NS,
+                seq,
+                offer.task,
+                peer,
+                offer.claim_gen,
+                now,
+                seq,
+                encode_offer(replace(offer, claim_gen=0, worker="")),
+            ),
+        )
+        if changed.rowcount != 1:
+            raise ValueError("stale heartbeat")
+
+
+def heartbeat(config: Path, offer: Offer) -> None:
+    cfg = setup.private_json(config)
+    peer, port, context, pin, key = sender.connection(config)
+    packet = HEARTBEAT + encode(
+        dict(offer=json.loads(encode_offer(offer)), sequence=time.time_ns())
+    )
+    ack = transport.transmit(
+        (peer, port), context, str(cfg["server_name"]), pin, packet
+    )
+    if not hmac.compare_digest(ack, hmac.digest(key, HEARTBEAT + packet, "sha256")):
+        raise ValueError("unauthenticated heartbeat acknowledgement")
+
 
 def queue(journal: Path, offer: Offer, policy: str) -> None:
     if offer.claim_gen:
@@ -206,6 +296,7 @@ def demand(packet: bytes, allowed: tuple[str, ...], peer: str) -> Demand:
 
 
 def _select(journal: Path, request: Demand) -> bytes:
+    expire(journal)
     with database.transaction(journal) as db:
         _schema(db)
         for raw, phase, owner, generation in db.execute(
@@ -228,6 +319,16 @@ def _select(journal: Path, request: Demand) -> bytes:
             db.execute(
                 "UPDATE work SET phase='awaiting_remote' WHERE id=?", (offer.task,)
             )
+            now = time.time_ns()
+            cutoff = (
+                now
+                + int(json.loads(offer.parameters)["timeout"]) * 1_000_000_000
+                + LEASE_NS
+            )
+            db.execute(
+                "INSERT INTO route_leases(task,claim_gen,worker,deadline,cutoff) VALUES(?,?,?,?,?)",
+                (offer.task, generation + 1, request.worker, now + LEASE_NS, cutoff),
+            )
             return encode_offer(
                 replace(offer, worker=request.worker, claim_gen=generation + 1)
             )
@@ -248,6 +349,10 @@ def reclaim(
             raise ValueError("stale retirement")
         if verify_retired(claim) is not True:
             raise ValueError("retirement not proven")
+        db.execute(
+            "DELETE FROM route_leases WHERE task=? AND claim_gen=?",
+            (claim.task, claim.claim_gen),
+        )
         db.execute("UPDATE routes SET worker=NULL WHERE task=?", (claim.task,))
         db.execute("UPDATE work SET phase='waiting' WHERE id=?", (claim.task,))
 
@@ -274,6 +379,14 @@ def _finish(journal: Path, allowed: tuple[str, ...], body: bytes, peer: str) -> 
         ).fetchone()
         if not row or row[0] != encode_offer(replace(offer, worker="", claim_gen=0)):
             raise ValueError("unregistered or stale claim")
+        _schema(db)
+        lease = db.execute(
+            "SELECT deadline,expired FROM route_leases WHERE task=?", (task,)
+        ).fetchone()
+        if lease and (
+            lease[1] or (row[1] == "awaiting_remote" and lease[0] <= time.time_ns())
+        ):
+            raise ValueError("expired claim")
         phase = "qualified" if data["passed"] else "failed"
         if row[1] == "awaiting_remote":
             receipts.accept(db, task, ticket, "result", body)
@@ -287,6 +400,9 @@ def handler(journal: Path, allowed: object, key: bytes, peer: str) -> transport.
     permitted = lanes(allowed)
 
     def serve(packet: bytes) -> bytes:
+        if packet.startswith(HEARTBEAT) and len(packet) <= 8192:
+            _renew(journal, permitted, peer, packet[len(HEARTBEAT) :])
+            return hmac.digest(key, HEARTBEAT + packet, "sha256")
         if packet.startswith(POLL) and len(packet) <= 8192:
             raw = _select(journal, demand(packet[len(POLL) :], permitted, peer))
             return transport.Reply(hmac.digest(key, packet + raw, "sha256") + raw)

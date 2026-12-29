@@ -100,6 +100,46 @@ def private_address(value: str) -> str:
     return str(address)
 
 
+def route_journals(rules: list[dict[str, Any]]) -> tuple[Path, ...]:
+    """Collect only configured route journals, rejecting unsafe path identities."""
+    result: set[Path] = set()
+    for rule in rules:
+        if rule["kind"] != "routes":
+            continue
+        value = rule["journal"]
+        if not isinstance(value, str):
+            raise TypeError("invalid route journal")
+        path = Path(value)
+        if not path.is_absolute() or path.resolve(strict=True) != path:
+            raise ValueError("invalid route journal")
+        result.add(path)
+    return tuple(sorted(result))
+
+
+def _sweep(journals: tuple[Path, ...]) -> None:
+    if not journals:
+        return
+    from .routing import expire
+
+    for journal in journals:
+        expire(journal)
+
+
+def run_intake(
+    stop: threading.Event, service: Intake, journals: tuple[Path, ...]
+) -> None:
+    """Sweep once at startup and periodically independently of connection traffic."""
+    _sweep(journals)
+    service.start()
+    try:
+        while not stop.wait(2):
+            if service.thread is None or not service.thread.is_alive():
+                raise RuntimeError("intake stopped")
+            _sweep(journals)
+    finally:
+        service.stop()
+
+
 def serve(config_path: Path) -> None:
     info = config_path.lstat()
     if (
@@ -114,6 +154,7 @@ def serve(config_path: Path) -> None:
     cfg = json.loads(config_path.read_bytes(), object_pairs_hook=pairs)
     if cfg["schema"] != "dispatch-intake-v1" or not 1 <= len(cfg["rules"]) <= 128:
         raise ValueError("invalid intake configuration")
+    journals = route_journals(cfg["rules"])
     local, peer = private_address(cfg["local"]), private_address(cfg["peer"])
     cert, private, ca = map(
         Path, (cfg["certificate"], cfg["key"], cfg["peer_certificate"])
@@ -170,10 +211,4 @@ def serve(config_path: Path) -> None:
         listener.bind((local, cfg["port"]))
         listener.listen(4)
         service = Intake(tls, listener, {cfg["peer_pin"]: handlers})
-        service.start()
-        try:
-            while not stop.wait(1):
-                if service.thread is None or not service.thread.is_alive():
-                    raise RuntimeError("intake stopped")
-        finally:
-            service.stop()
+        run_intake(stop, service, journals)

@@ -10,8 +10,10 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from dispatch_core import approval, cli, database, notifications, routing, setup
+from dispatch_core.worker import RetiredFailure
 
 
 class Routes(unittest.TestCase):
@@ -127,7 +129,9 @@ class Routes(unittest.TestCase):
         self.end(first, True, b"passed")
         with self.assertRaises(ValueError):
             self.end(first, False, b"passed")
-        self.end(second, False, b"failed")
+        self.end(
+            second, False, RetiredFailure("execution_nonzero", b"failed").receipt()
+        )
         for lane in self.lanes:
             self.assertFalse(self.request(lane))
         with database.transaction(self.journal) as db:
@@ -224,6 +228,67 @@ class Routes(unittest.TestCase):
         with database.transaction(self.journal) as db:
             self.assertEqual(len(notifications.all_items(db)), 2)
 
+    def pulse(self, offer: routing.Offer, sequence: int) -> None:
+        packet = routing.HEARTBEAT + routing.encode(
+            {"offer": json.loads(routing.encode_offer(offer)), "sequence": sequence}
+        )
+        self.assertEqual(
+            self.handler(packet),
+            hmac.digest(self.key, routing.HEARTBEAT + packet, "sha256"),
+        )
+
+    def test_lease_fences_heartbeat_and_expiry_and_never_expires_waiters(self) -> None:
+        first, second = map(self.submit, self.lanes)
+        with patch.object(time, "time_ns", return_value=1_000_000_000) as now:
+            offer = routing.parse_offer(self.request(self.lanes[0]))
+            now.return_value = 40_000_000_000
+            self.pulse(offer, 1)
+            with self.assertRaises(ValueError):
+                self.pulse(offer, 1)
+            now.return_value = 50_000_000_000
+            self.assertEqual(routing.expire(self.journal), 0)
+            self.pulse(offer, 2)
+            now.return_value = 76_000_000_000
+            with self.assertRaises(ValueError):
+                self.end(first, True, b"late")
+            with self.assertRaises(ValueError):
+                self.pulse(offer, 3)
+            self.assertEqual(routing.expire(self.journal), 1)
+            self.assertEqual(routing.expire(self.journal), 0)
+            with self.assertRaises(ValueError):
+                self.end(first, False, b"late")
+            self.assertFalse(self.request(self.lanes[0]))
+            self.assertEqual(
+                routing.parse_offer(self.request(self.lanes[1])).task, second.task
+            )
+        with database.transaction(self.journal) as db:
+            events = notifications.all_items(db)
+            self.assertEqual(
+                [(x.task, x.state) for x in events], [(first.task, "pending")]
+            )
+            raw = db.execute(
+                "SELECT payload FROM receipts WHERE task=?", (first.task,)
+            ).fetchone()[0]
+            self.assertEqual(
+                json.loads(bytes.fromhex(json.loads(raw)["output"]))["category"],
+                "lease_expired",
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT phase FROM work WHERE id=?", (first.task,)
+                ).fetchone(),
+                ("failed",),
+            )
+
+    def test_stale_heartbeat_cannot_extend_new_generation(self) -> None:
+        self.submit(self.lanes[0])
+        old = routing.parse_offer(self.request(self.lanes[0]))
+        routing.reclaim(self.journal, old, verify_retired=lambda _: True)
+        current = routing.parse_offer(self.request(self.lanes[0]))
+        with self.assertRaises(ValueError):
+            self.pulse(old, 4)
+        self.pulse(current, 1)
+
     def test_closed_parameter_schema_and_policy(self) -> None:
         with self.assertRaises(ValueError):
             self.request("not-registered-v1")
@@ -254,7 +319,6 @@ class Routes(unittest.TestCase):
     def test_two_claims_over_mutual_tls(self) -> None:
         import socket
         import ssl
-        from unittest.mock import patch
 
         from test_roundtrip import identity
 
@@ -319,6 +383,8 @@ class Routes(unittest.TestCase):
                         cfg, names[1:], free_slots=1, capacity=(1, 1024, 4096)
                     )
                     assert left and right
+                    routing.heartbeat(cfg, left)
+                    routing.heartbeat(cfg, right)
                     self.assertEqual((left.task, right.task), (first.task, second.task))
                     routing.finish(cfg, right, False, b"child exited with code 1")
                     routing.finish(cfg, left, True, b"dynamic verified output")

@@ -37,7 +37,7 @@ class TimeoutTests(unittest.TestCase):
             "cwd": str(root),
             "timeout": 1,
             "priority": 0,
-            "resources": {"cpu": 1, "memory": 1, "disk": 1, "exclusive": []},
+            "resources": {"cpu": 1, "memory": 1, "disk": 1, "exclusive": list[str]()},
         }
         config = root / "worker.json"
         config.write_bytes(

@@ -9,11 +9,12 @@ import hashlib
 import json
 import os
 import random
+import re
 import sqlite3
 import stat
 import subprocess
 import sys
-import time
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -228,6 +229,96 @@ def _free_slots(
     )
 
 
+def heartbeat_once(
+    config: Path,
+    settings: Settings,
+    journal: Path,
+    worker: Worker,
+    offer: routing.Offer,
+    child: subprocess.Popen[bytes],
+    previous_nonce: str | None,
+) -> str | None:
+    """Send only for this live child, exact pending offer and current local claim.
+
+    Delivery can race child exit; the server must fence the remote generation.
+    """
+    if offer.claim_gen <= 0 or child.poll() is not None:
+        return None
+    if read_settings(config) != settings:
+        raise ValueError("poller authority changed")
+    with database.transaction(journal) as db:
+        row = db.execute(
+            "SELECT offer,done FROM poller_offers WHERE task=?", (offer.task,)
+        ).fetchone()
+    if row is None or row[1] != 0 or row[0] != routing.encode_offer(offer):
+        return None
+    with database.transaction(worker.root / "dispatch.sqlite") as db:
+        claim = db.execute(
+            "SELECT phase,generation,nonce,pid,epoch,owner_start,owner_boot FROM work JOIN worker_jobs USING(id) WHERE id=?",
+            (offer.task,),
+        ).fetchone()
+    if (
+        claim is None
+        or claim[0] != "running"
+        or not isinstance(claim[1], str)
+        or claim[1] != claim[2]
+        or re.fullmatch(r"[0-9a-f]{48}", claim[1]) is None
+        or type(claim[3]) is not int
+        or claim[3] <= 1
+        or claim[3] != child.pid
+        or type(claim[4]) is not int
+        or claim[4] <= 0
+        or not isinstance(claim[5], str)
+        or not claim[5]
+        or not isinstance(claim[6], str)
+        or not claim[6]
+        or (previous_nonce is not None and claim[1] != previous_nonce)
+    ):
+        return None
+    if child.poll() is not None:
+        return None
+    try:
+        routing.heartbeat(config, offer)
+    except OSError:
+        pass
+    except ValueError as error:
+        if str(error) != "truncated receipt":
+            raise
+    return str(claim[1])
+
+
+def heartbeat_loop(
+    config: Path,
+    settings: Settings,
+    journal: Path,
+    worker: Worker,
+    offer: routing.Offer,
+    child: subprocess.Popen[bytes],
+    stop: threading.Event,
+    fatal: threading.Event,
+) -> None:
+    nonce: str | None = None
+    while not stop.wait(5):
+        if child.poll() is not None:
+            return
+        try:
+            seen = heartbeat_once(
+                config, settings, journal, worker, offer, child, nonce
+            )
+            if seen is not None:
+                nonce = seen
+        except OSError:
+            continue
+        except ValueError as error:
+            if str(error) == "truncated receipt":
+                continue
+            fatal.set()
+            return
+        except Exception:
+            fatal.set()
+            return
+
+
 def _run_offers(
     config: Path,
     settings: Settings,
@@ -235,6 +326,8 @@ def _run_offers(
     worker: Worker,
     offers: list[routing.Offer],
     children: dict[str, subprocess.Popen[bytes]],
+    beats: dict[str, tuple[threading.Event, threading.Thread]],
+    fatal: threading.Event,
 ) -> None:
     for offer in offers:
         cli.enqueue_routed(
@@ -266,6 +359,22 @@ def _run_offers(
                     offer.task,
                 ]
             )
+            stop = threading.Event()
+            thread = threading.Thread(
+                target=heartbeat_loop,
+                args=(
+                    config,
+                    settings,
+                    journal,
+                    worker,
+                    offer,
+                    children[offer.task],
+                    stop,
+                    fatal,
+                ),
+            )
+            beats[offer.task] = (stop, thread)
+            thread.start()
         elif phase not in {"queued", "running"}:
             raise ValueError("held routed task requires review")
 
@@ -291,29 +400,44 @@ def discover_once(
 def _loop(config: Path, settings: Settings) -> None:
     journal = settings.spool / "poller.sqlite"
     children: dict[str, subprocess.Popen[bytes]] = {}
+    beats: dict[str, tuple[threading.Event, threading.Thread]] = {}
+    fatal = threading.Event()
     delay = settings.poll_seconds
-    while True:
-        current = read_settings(config)
-        if current != settings:
-            raise ValueError("poller authority changed")
-        for task, proc in list(children.items()):
-            if proc.poll() is not None:
-                del children[task]
-        offers = pending(journal)
-        worker = cli.start_worker(settings.worker_config)
-        _run_offers(config, settings, journal, worker, offers, children)
-        busy = {offer.lane for offer in offers}
-        available = tuple(lane for lane in settings.lanes if lane not in busy)
-        free, capacity = _available(settings, worker, children, offers)
-        discovered = discover_once(config, available, free, capacity)
-        if discovered is not None:
-            if discovered.lane not in available:
-                raise ValueError("offer outside available lanes")
-            remember(journal, discovered)
-            delay = settings.poll_seconds
-        else:
-            delay = min(settings.max_backoff_seconds, delay * 1.5)
-        time.sleep(random.SystemRandom().uniform(delay * 0.8, delay))
+    try:
+        while True:
+            if fatal.is_set():
+                raise ValueError("heartbeat authority failure")
+            current = read_settings(config)
+            if current != settings:
+                raise ValueError("poller authority changed")
+            for task, proc in list(children.items()):
+                if proc.poll() is not None:
+                    stop, thread = beats.pop(task)
+                    stop.set()
+                    thread.join()
+                    del children[task]
+            offers = pending(journal)
+            worker = cli.start_worker(settings.worker_config)
+            _run_offers(
+                config, settings, journal, worker, offers, children, beats, fatal
+            )
+            busy = {offer.lane for offer in offers}
+            available = tuple(lane for lane in settings.lanes if lane not in busy)
+            free, capacity = _available(settings, worker, children, offers)
+            discovered = discover_once(config, available, free, capacity)
+            if discovered is not None:
+                if discovered.lane not in available:
+                    raise ValueError("offer outside available lanes")
+                remember(journal, discovered)
+                delay = settings.poll_seconds
+            else:
+                delay = min(settings.max_backoff_seconds, delay * 1.5)
+            fatal.wait(random.SystemRandom().uniform(delay * 0.8, delay))
+    finally:
+        for stop, _ in beats.values():
+            stop.set()
+        for _, thread in beats.values():
+            thread.join()
 
 
 def main() -> None:

@@ -4,16 +4,19 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 import os
 import re
+import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import database, notifications, routing, setup
-from .fields import arguments, fields
+from .fields import arguments, fields, pairs
 
 
 def sha(data: bytes) -> str:
@@ -165,6 +168,62 @@ def _allowed(config: Path, journal: Path) -> tuple[str, ...]:
     raise ValueError("missing route rule")
 
 
+def _failure_record(db: sqlite3.Connection, item: Approval) -> tuple[str, str]:
+    row = db.execute(
+        "SELECT payload FROM receipts WHERE task=? AND generation=? AND digest=? AND gate='result'",
+        (item.task, item.ticket, item.expected),
+    ).fetchone()
+    require(row and isinstance(row[0], bytes) and sha(row[0]) == item.expected)
+    terminal = fields(
+        json.loads(row[0], object_pairs_hook=pairs), {"offer", "passed", "output"}
+    )
+    require(terminal["passed"] is False and isinstance(terminal["output"], str))
+    offer = routing.parse_offer(routing.encode(terminal["offer"]))
+    require(offer.task == item.task and offer.ticket == item.ticket)
+    try:
+        payload = bytes.fromhex(terminal["output"])
+        failure = fields(
+            json.loads(payload, object_pairs_hook=pairs),
+            {"schema", "category", "output_base64"},
+        )
+        category = failure["category"]
+        encoded = failure["output_base64"]
+        require(
+            failure["schema"] == "dispatch-failure-v1"
+            and isinstance(category, str)
+            and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", category) is not None
+            and isinstance(encoded, str)
+        )
+        base64.b64decode(encoded, validate=True)
+    except (ValueError, UnicodeError, binascii.Error) as error:
+        raise ValueError("invalid failure receipt") from error
+    return category, sha(payload)
+
+
+def _record_blocker(db: sqlite3.Connection, item: Approval) -> None:
+    category, failure_digest = _failure_record(db, item)
+    db.execute("""CREATE TABLE IF NOT EXISTS blockers (
+        event TEXT PRIMARY KEY, task TEXT NOT NULL, ticket TEXT NOT NULL,
+        receipt TEXT NOT NULL, category TEXT NOT NULL, failure_sha256 TEXT NOT NULL,
+        UNIQUE(task, ticket))""")
+    expected = (
+        item.event,
+        item.task,
+        item.ticket,
+        item.expected,
+        category,
+        failure_digest,
+    )
+    row = db.execute(
+        "SELECT event,task,ticket,receipt,category,failure_sha256 FROM blockers WHERE event=? OR (task=? AND ticket=?)",
+        (item.event, item.task, item.ticket),
+    ).fetchall()
+    if not row:
+        db.execute("INSERT INTO blockers VALUES (?,?,?,?,?,?)", expected)
+    else:
+        require(row == [expected])
+
+
 def advance(config: Path, item: Approval) -> None:
     """Commit terminal status before returning the wake acknowledgement."""
     current = approved(
@@ -174,6 +233,8 @@ def advance(config: Path, item: Approval) -> None:
     notified = current.verify()
     with database.transaction(item.journal) as db:
         require(notifications.current(db, notified) == notified)
+        if not item.passed:
+            _record_blocker(db, item)
         result = "qualified" if item.passed else "failed"
         changed = db.execute(
             """UPDATE routes SET outcome=? WHERE task=? AND ticket=?

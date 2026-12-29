@@ -67,3 +67,18 @@ intact so the poller can deliver the failed result without re-executing it.
 A headless acknowledgement records a receipt in the owner ledger. It does
 not resume a Desktop conversation. The poller continues taking approved
 work independently. Retrying a failed proof requires a fresh authorization.
+
+## Worker liveness
+
+A new assignment gets a 45-second receiver lease. The poller attempts a
+heartbeat every five seconds while its child and worker journal still match
+the assigned generation. The receiver checks the peer certificate, exact
+offer, generation and increasing sequence. It never extends the lease beyond
+the command budget plus 45 seconds. Queued jobs have no expiry. Pre-upgrade
+claims without a lease remain held for explicit reconciliation.
+
+The receiver checks leases on startup, during discovery and every two
+seconds. Expiry records a failed receipt and pending notification atomically.
+Late results and heartbeats are rejected. Expiry does not prove retirement
+or authorize a replacement execution. The owner records the exact failure
+category, task, event and evidence digest in the blocker ledger before ACK.
