@@ -18,8 +18,8 @@ from typing import cast
 from unittest.mock import patch
 
 from dispatch_core import cli, scratch
-from dispatch_core.host_lease import linux_reaper
 from dispatch_core.worker import Claim, Worker
+from verified_tooling.process import linux_reaper
 
 
 class ScratchTests(unittest.TestCase):
@@ -84,7 +84,7 @@ class ScratchTests(unittest.TestCase):
             dummy = subprocess.Popen(
                 [sys.executable, "-c", "import time; time.sleep(60)"]
             )
-            script = """import json,sys,time\nfrom dataclasses import asdict\nfrom pathlib import Path\nfrom dispatch_core.host_lease import linux_reaper
+            script = """import json,sys,time\nfrom dataclasses import asdict\nfrom pathlib import Path\nfrom verified_tooling.process import linux_reaper
 from dispatch_core.worker import Worker\nfrom dispatch_core import cli, scratch\nw=Worker(Path(sys.argv[1]), {"fixture":lambda p,c:b"ok"})\nclaim,_,_=w._claim()\nd,r=scratch.create(w.root,claim,Path(sys.argv[2]))\nprint(json.dumps({"claim":asdict(claim),"directory":str(d),"record":str(r)}),flush=True)\ntime.sleep(60)\n"""
             owner = subprocess.Popen(
                 [sys.executable, "-B", "-c", script, str(root), os.getcwd()],

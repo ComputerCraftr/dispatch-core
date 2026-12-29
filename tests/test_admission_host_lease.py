@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from dispatch_core.host_lease import LeaseChanged, acquire, create_run_scratch
 from dispatch_core.host_lease.platforms import supported
-from dispatch_core.host_lease.process_group import wait_status
+from verified_tooling.process.process_group import wait_status
 
 
 def python_argv(mode: str, *args: str) -> list[str]:
@@ -542,6 +542,9 @@ class HostLeaseTests(unittest.TestCase):
         repo = Path(__file__).resolve().parents[1]
         package = self.root / "dispatch_core"
         package.mkdir()
+        (self.root / "verified_tooling").symlink_to(
+            repo / "verified_tooling", target_is_directory=True
+        )
         (package / "__init__.py").write_text("", encoding="utf-8")
         shutil.copytree(
             repo / "dispatch_core" / "host_lease",

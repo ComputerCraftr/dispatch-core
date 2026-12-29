@@ -55,6 +55,8 @@ class SetupProfileTests(unittest.TestCase):
                     "0" * 64,
                     "a" * 40,
                     bootstrap=Path(sys.executable),
+                    tooling_wheel=home / "missing-tooling.whl",
+                    tooling_digest="0" * 64,
                     agent_profile=missing,
                 )
             self.assertEqual(list(home.iterdir()), [])

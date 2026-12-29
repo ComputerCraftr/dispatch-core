@@ -2,7 +2,7 @@
 """Build an isolated wheel from HEAD and exercise its installed local runtime.
 
 Requires an existing Python >=3.12 with pip and setuptools >=77.0.3.
-No network, build isolation, checkout submodule, or global install is used.
+The two source archives are built offline and installed outside the checkout.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,32 +46,15 @@ def requirements() -> None:
         raise ValueError("setuptools >=77.0.3 required")
 
 
-def inspect_wheel(wheel: Path) -> None:
-    with zipfile.ZipFile(wheel) as archive:
-        names = archive.namelist()
-        if (
-            len(names) != len(set(names))
-            or not any(x == "dispatch_core/cli.py" for x in names)
-            or not any(x == "dispatch_core/host_lease/process_group.py" for x in names)
-        ):
-            raise ValueError("wheel content is incomplete or duplicated")
-        if any(
-            not (
-                n.startswith("dispatch_core/")
-                or n.startswith("dispatch_core-")
-                and ".dist-info/" in n
-            )
-            or n.endswith((".pyc", ".pyo"))
-            or "verified_tooling" in n
-            for n in names
-        ):
-            raise ValueError("unexpected wheel content")
-        metadata = [n for n in names if n.endswith(".dist-info/METADATA")]
-        if len(metadata) != 1 or any(
-            line.startswith(b"Requires-Dist:")
-            for line in archive.read(metadata[0]).splitlines()
-        ):
-            raise ValueError("unexpected runtime dependency")
+def inspect_wheel(wheel: Path, *, tooling: bool = False) -> None:
+    """Use the installer's exact pinned-wheel content and metadata policy."""
+    sys.path.insert(0, str(ROOT))
+    try:
+        from dispatch_core.setup import verify_wheel
+    finally:
+        sys.path.pop(0)
+
+    verify_wheel(wheel, hashlib.sha256(wheel.read_bytes()).hexdigest(), tooling=tooling)
 
 
 def consumer_python() -> str:
@@ -216,6 +198,52 @@ def main() -> None:
             or (export / ".git").exists()
         ):
             raise ValueError("export contains checkout or submodule")
+        tree_link = (
+            run(
+                [
+                    "git",
+                    "--no-replace-objects",
+                    "ls-tree",
+                    revision,
+                    "--",
+                    "verified_tooling",
+                ],
+                cwd=ROOT,
+                env=env,
+            )
+            .decode("ascii")
+            .strip()
+        )
+        prefix = "160000 commit "
+        if not tree_link.startswith(prefix) or not tree_link.endswith(
+            "\tverified_tooling"
+        ):
+            raise ValueError("missing exact tooling Gitlink")
+        tooling_revision = tree_link.removeprefix(prefix).removesuffix(
+            "\tverified_tooling"
+        )
+        if len(tooling_revision) != 40 or any(
+            c not in "0123456789abcdef" for c in tooling_revision
+        ):
+            raise ValueError("invalid tooling Gitlink")
+        tooling_export = scratch / "tooling-export"
+        tooling_export.mkdir()
+        tooling_archive = scratch / "tooling.tar"
+        run(
+            [
+                "git",
+                "--no-replace-objects",
+                "archive",
+                "--format=tar",
+                "-o",
+                str(tooling_archive),
+                tooling_revision,
+            ],
+            cwd=ROOT / "verified_tooling",
+            env=env,
+        )
+        with tarfile.open(tooling_archive) as source:
+            source.extractall(tooling_export, filter="data")
         wheels = scratch / "wheels"
         wheels.mkdir()
         run(
@@ -237,10 +265,33 @@ def main() -> None:
             cwd=scratch,
             env=env,
         )
-        files = list(wheels.glob("*.whl"))
+        files = list(wheels.glob("dispatch_core-*.whl"))
         if len(files) != 1:
-            raise ValueError("expected one wheel")
+            raise ValueError("expected one Dispatch wheel")
         inspect_wheel(files[0])
+        run(
+            [
+                executable,
+                "-I",
+                "-B",
+                "-m",
+                "pip",
+                "wheel",
+                "--no-index",
+                "--no-build-isolation",
+                "--no-deps",
+                "--no-cache-dir",
+                "--wheel-dir",
+                str(wheels),
+                str(tooling_export),
+            ],
+            cwd=scratch,
+            env=env,
+        )
+        tooling_files = list(wheels.glob("verified_tooling-*.whl"))
+        if len(tooling_files) != 1:
+            raise ValueError("expected one tooling wheel")
+        inspect_wheel(tooling_files[0], tooling=True)
         venv = scratch / "venv"
         run(
             [executable, "-I", "-B", "-m", "venv", "--without-pip", str(venv)],
@@ -248,6 +299,28 @@ def main() -> None:
             env=env,
         )
         python = venv / "bin/python"
+        missing = subprocess.run(
+            [
+                executable,
+                "-I",
+                "-B",
+                "-m",
+                "pip",
+                "--python",
+                str(python),
+                "install",
+                "--no-index",
+                "--no-compile",
+                str(files[0]),
+            ],
+            cwd=scratch,
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=120,
+        )
+        if missing.returncode == 0 or b"verified-tooling" not in missing.stderr.lower():
+            raise ValueError("missing tooling dependency was not rejected")
         run(
             [
                 executable,
@@ -259,14 +332,15 @@ def main() -> None:
                 str(python),
                 "install",
                 "--no-index",
-                "--no-deps",
                 "--no-compile",
                 str(files[0]),
+                str(tooling_files[0]),
             ],
             cwd=scratch,
             env=env,
         )
-        script = 'import importlib.metadata as m, importlib.util as u, pathlib, sys, dispatch_core; p=pathlib.Path(dispatch_core.__file__).resolve(); assert p.is_relative_to(pathlib.Path(sys.prefix).resolve()); assert not (m.distribution("dispatch-core").requires or []); assert u.find_spec("pip") is None; print(p)'
+        script = 'import importlib.metadata as m, importlib.util as u, pathlib, sys, dispatch_core, verified_tooling.process; from dispatch_core import cli; from verified_tooling.process import process_group; assert cli.run_group is process_group.run_group; p=pathlib.Path(dispatch_core.__file__).resolve(); q=pathlib.Path(verified_tooling.__file__).resolve(); assert p.is_relative_to(pathlib.Path(sys.prefix).resolve()); assert q.is_relative_to(pathlib.Path(sys.prefix).resolve()); assert m.distribution("dispatch-core").requires == ["verified-tooling==0.1.0"]; assert u.find_spec("pip") is None; print(p)'
+
         run([str(python), "-I", "-B", "-c", script], cwd=scratch, env=env)
         smoke(python, scratch, env)
         if any(
@@ -286,6 +360,10 @@ def main() -> None:
                 {
                     "revision": revision,
                     "wheel_sha256": hashlib.sha256(files[0].read_bytes()).hexdigest(),
+                    "tooling_revision": tooling_revision,
+                    "tooling_wheel_sha256": hashlib.sha256(
+                        tooling_files[0].read_bytes()
+                    ).hexdigest(),
                     "status": "passed",
                 },
                 sort_keys=True,

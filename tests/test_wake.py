@@ -86,7 +86,7 @@ class WakeTests(unittest.TestCase):
         self.assertEqual(self.state(), first)
 
     def test_unverified_child_aborts_without_consumption(self) -> None:
-        from dispatch_core.host_lease.process_group import GroupUnverified
+        from verified_tooling.process.process_group import GroupUnverified
 
         self.configure("pass")
         with patch(

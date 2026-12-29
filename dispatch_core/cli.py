@@ -21,10 +21,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
+from verified_tooling.process import linux_reaper
+from verified_tooling.process.process_group import GroupInterrupted, run_group
+
 from . import database, scratch
 from .fields import arguments, fields, pairs, strings
-from .host_lease import linux_reaper
-from .host_lease.process_group import GroupInterrupted, run_group
 from .worker import MAX_OUTPUT, Budget, Claim, Resources, RetiredFailure, Worker
 
 MAX_CONFIG = 1_048_576

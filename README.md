@@ -8,9 +8,9 @@ or the [CLI guide](docs/cli.md). For optional notifications see the
 
 ## Run the controls
 
-Use Python 3.12 or newer on POSIX with OpenSSL on PATH. The installed service uses only
-the Python standard library. For development run `git submodule update --init`,
-then `python3 -B tests/run.py`. The pinned development submodule provides
+Use Python 3.12 or newer on POSIX with OpenSSL on PATH. The service uses the Verified Tooling base wheel for process supervision.
+That wheel requires only the Python standard library. For development run `git submodule update --init`,
+then `python3 -B tests/run.py`. The same pinned submodule provides
 test inventory, diagnostics and strict quality checks. From an isolated
 environment with the pinned dependencies in `verified_tooling/requirements-quality.txt`
 and Node 26.15.1 run `python3 -B -m verified_tooling.quality --gitlink verified_tooling`.
@@ -72,7 +72,7 @@ and agent authorization belong in consuming adapters.
 
 ### Persistent authenticated work discovery
 
-Install a pinned wheel using `python -IB -m dispatch_core.setup install` with
+Install the paired pinned wheels using `python -IB -m dispatch_core.setup install` with
 the wheel, digest and revision options. Stop existing services only after
 checking their journals. The installed `bin/dispatch` starts the final version's
 isolated interpreter. A private `poller.json` selects outbound polling instead

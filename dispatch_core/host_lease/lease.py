@@ -26,7 +26,8 @@ from pathlib import Path
 from typing import cast
 from uuid import uuid4
 
-from . import process_group as _groups
+from verified_tooling.process import process_group as _groups
+
 from .commands import process
 from .platforms import supported
 

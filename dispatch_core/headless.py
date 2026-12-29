@@ -13,10 +13,11 @@ from pathlib import Path
 from typing import cast
 from uuid import UUID
 
+from verified_tooling.process.process_group import run_group
+
 from . import agent_profile, setup
 from .approval import advance, approved, checked_tool, require, sha
 from .fields import fields, pairs
-from .host_lease.process_group import run_group
 from .host_lease.runtime import private_directory_identity
 
 

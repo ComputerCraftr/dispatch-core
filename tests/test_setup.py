@@ -204,7 +204,7 @@ class SetupTests(unittest.TestCase):
             (site,) = (local / "lib").glob("python*/site-packages")
             (site / "pip").symlink_to(pip_package, target_is_directory=True)
         source = Path(__file__).resolve().parents[1]
-        wheel = self.home / "dispatch_core-0.1-py3-none-any.whl"
+        wheel = self.home / "dispatch_core-0.1.0-py3-none-any.whl"
         records: list[tuple[str, str, str]] = []
         with zipfile.ZipFile(wheel, "w") as archive:
 
@@ -222,18 +222,50 @@ class SetupTests(unittest.TestCase):
                     add(path.relative_to(source).as_posix(), path.read_bytes())
             add("dispatch_core/headless.py", b"import sys\nprint(repr(sys.argv[1:]))\n")
             add(
-                "dispatch_core-0.1.dist-info/METADATA",
-                b"Metadata-Version: 2.1\nName: dispatch-core\nVersion: 0.1\n",
+                "dispatch_core-0.1.0.dist-info/METADATA",
+                b"Metadata-Version: 2.1\nName: dispatch-core\nVersion: 0.1.0\nRequires-Dist: verified-tooling==0.1.0\n",
             )
             add(
-                "dispatch_core-0.1.dist-info/WHEEL",
+                "dispatch_core-0.1.0.dist-info/WHEEL",
                 b"Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
             )
-            records.append(("dispatch_core-0.1.dist-info/RECORD", "", ""))
+            records.append(("dispatch_core-0.1.0.dist-info/RECORD", "", ""))
             text = io.StringIO(newline="")
             csv.writer(text, lineterminator="\n").writerows(records)
-            archive.writestr("dispatch_core-0.1.dist-info/RECORD", text.getvalue())
+            archive.writestr("dispatch_core-0.1.0.dist-info/RECORD", text.getvalue())
         digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+        tooling = self.home / "verified_tooling-0.1.0-py3-none-any.whl"
+        tooling_records: list[tuple[str, str, str]] = []
+        with zipfile.ZipFile(tooling, "w") as archive:
+
+            def add_tooling(name: str, data: bytes) -> None:
+                archive.writestr(name, data)
+                value = (
+                    base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+                    .rstrip(b"=")
+                    .decode()
+                )
+                tooling_records.append((name, "sha256=" + value, str(len(data))))
+
+            add_tooling("verified_tooling/__init__.py", b"")
+            add_tooling("verified_tooling/process/__init__.py", b"")
+            add_tooling(
+                "verified_tooling/process/process_group.py",
+                b"def run_group(*args, **kwargs): return 0\n",
+            )
+            add_tooling(
+                "verified_tooling-0.1.0.dist-info/METADATA",
+                b'Metadata-Version: 2.1\nName: verified-tooling\nVersion: 0.1.0\nRequires-Dist: ruff==0.17.8; extra == "quality"\nRequires-Dist: mypy==2.5.0; extra == "quality"\nRequires-Dist: pyright==1.1.414; extra == "quality"\nRequires-Dist: PyYAML==6.0.3; extra == "yaml"\n',
+            )
+            add_tooling(
+                "verified_tooling-0.1.0.dist-info/WHEEL",
+                b"Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+            )
+            tooling_records.append(("verified_tooling-0.1.0.dist-info/RECORD", "", ""))
+            text = io.StringIO(newline="")
+            csv.writer(text, lineterminator="\n").writerows(tooling_records)
+            archive.writestr("verified_tooling-0.1.0.dist-info/RECORD", text.getvalue())
+        tooling_digest = hashlib.sha256(tooling.read_bytes()).hexdigest()
         paths = layout(self.home, "linux")
         private_directory(paths.config, self.home)
         queue = self.home / "queue"
@@ -279,6 +311,8 @@ class SetupTests(unittest.TestCase):
                     digest,
                     "a" * 40,
                     bootstrap=interpreter,
+                    tooling_wheel=tooling,
+                    tooling_digest=tooling_digest,
                 ),
                 "installed",
             )
@@ -291,6 +325,8 @@ class SetupTests(unittest.TestCase):
                     digest,
                     "a" * 40,
                     bootstrap=interpreter,
+                    tooling_wheel=tooling,
+                    tooling_digest=tooling_digest,
                 ),
                 "unchanged",
             )
@@ -307,6 +343,20 @@ class SetupTests(unittest.TestCase):
             entry = paths.data / "venv/bin/dispatch"
             self.assertNotIn(b".stage-", entry.read_bytes())
             self.assertIn(b"usage:", run_tool([str(entry), "--help"], home=self.home))
+            # A 310cc153 installation has a v1 marker. Exercise its retained
+            # manifest and rollback before upgrading to the two-wheel stage.
+            legacy_marker = paths.data / "versions" / digest / "install.json"
+            legacy_marker.write_text(
+                json.dumps(
+                    {
+                        "schema": "dispatch-install-v1",
+                        "revision": "a" * 40,
+                        "wheel_sha256": digest,
+                    }
+                )
+            )
+            legacy_marker.chmod(0o600)
+            self.assertEqual(status(self.home, "linux")["status"], "configured")
             old_link = os.readlink(paths.data / "venv")
             old_marker = (paths.state / "installation.json").read_bytes()
             second_dir = self.home / "second"
@@ -326,6 +376,8 @@ class SetupTests(unittest.TestCase):
                     second_digest,
                     "b" * 40,
                     bootstrap=interpreter,
+                    tooling_wheel=tooling,
+                    tooling_digest=tooling_digest,
                 )
             self.assertEqual(os.readlink(paths.data / "venv"), old_link)
             self.assertEqual(
@@ -356,6 +408,8 @@ class SetupTests(unittest.TestCase):
                     second_digest,
                     "b" * 40,
                     bootstrap=interpreter,
+                    tooling_wheel=tooling,
+                    tooling_digest=tooling_digest,
                 )
             self.assertEqual(os.readlink(paths.data / "venv"), old_link)
             self.assertEqual(
@@ -480,14 +534,47 @@ class SetupTests(unittest.TestCase):
         with installation_lock(paths.state):
             pass
 
+    def test_install_cli_passes_both_wheel_pins(self) -> None:
+        import sys
+        from unittest.mock import patch
+
+        from dispatch_core.setup import main
+
+        arguments = [
+            "dispatch-setup",
+            "install",
+            "--wheel",
+            "/tmp/dispatch.whl",
+            "--sha256",
+            "a" * 64,
+            "--tooling-wheel",
+            "/tmp/tooling.whl",
+            "--tooling-sha256",
+            "b" * 64,
+            "--revision",
+            "c" * 40,
+        ]
+        with (
+            patch.object(sys, "argv", arguments),
+            patch("dispatch_core.setup.install", return_value="installed") as execute,
+            patch("builtins.print"),
+        ):
+            main()
+        self.assertEqual(
+            execute.call_args.kwargs["tooling_wheel"], Path("/tmp/tooling.whl")
+        )
+        self.assertEqual(execute.call_args.kwargs["tooling_digest"], "b" * 64)
+
     def test_wheel_rejects_link_and_traversal(self) -> None:
         for name in ("dispatch_core/../escape", "dispatch_core/link"):
             path = self.home / "malformed.whl"
             with zipfile.ZipFile(path, "w") as wheel:
                 wheel.writestr("dispatch_core/cli.py", "")
+                wheel.writestr("dispatch_core/setup.py", "")
                 wheel.writestr("dispatch_core/host_lease/process_group.py", "")
                 wheel.writestr(
-                    "dispatch_core-0.1.dist-info/METADATA", "Name: dispatch-core\n"
+                    "dispatch_core-0.1.0.dist-info/METADATA",
+                    "Name: dispatch-core\nVersion: 0.1.0\nRequires-Dist: verified-tooling==0.1.0\n",
                 )
                 info = zipfile.ZipInfo(name)
                 if name.endswith("link"):
@@ -500,9 +587,11 @@ class SetupTests(unittest.TestCase):
         path = self.home / "sample.whl"
         with zipfile.ZipFile(path, "w") as wheel:
             wheel.writestr("dispatch_core/cli.py", "")
+            wheel.writestr("dispatch_core/setup.py", "")
             wheel.writestr("dispatch_core/host_lease/process_group.py", "")
             wheel.writestr(
-                "dispatch_core-0.1.dist-info/METADATA", "Name: dispatch-core\n"
+                "dispatch_core-0.1.0.dist-info/METADATA",
+                "Name: dispatch-core\nVersion: 0.1.0\nRequires-Dist: verified-tooling==0.1.0\n",
             )
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         self.assertEqual(verify_wheel(path, digest), digest)
@@ -513,6 +602,6 @@ class SetupTests(unittest.TestCase):
             verify_wheel(path, digest)
         path.chmod(0o600)
         with zipfile.ZipFile(path, "a") as wheel:
-            wheel.writestr("dispatch_core-0.1.dist-info/other.pyc", b"bad")
+            wheel.writestr("dispatch_core-0.1.0.dist-info/other.pyc", b"bad")
         with self.assertRaises(ValueError):
             verify_wheel(path, hashlib.sha256(path.read_bytes()).hexdigest())

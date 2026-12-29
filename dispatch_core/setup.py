@@ -16,10 +16,12 @@ import zipfile
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import cast
 
-from .fields import pairs
+from .fields import pairs, strings
+from .wheels import verify_wheel as verify_wheel
+from .wheels import wheel_requirements
 
 
 @dataclass(frozen=True)
@@ -87,75 +89,6 @@ def private_directory(path: Path, home: Path) -> None:
             or info.st_mode & 0o022
         ):
             raise ValueError("unsafe user directory")
-
-
-def verify_wheel(path: Path, expected_sha256: str) -> str:
-    """Authenticate a bounded, dependency-free Dispatch Core wheel."""
-    if re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
-        raise ValueError("expected full SHA-256")
-    info = path.lstat()
-    if (
-        not path.is_absolute()
-        or path.resolve(strict=True) != path
-        or not stat.S_ISREG(info.st_mode)
-        or info.st_uid not in (0, os.getuid())
-        or info.st_mode & 0o022
-        or info.st_nlink != 1
-        or not 0 < info.st_size <= 32 * 1024 * 1024
-    ):
-        raise ValueError("unsafe wheel")
-    data = path.read_bytes()
-    after = path.lstat()
-    if (
-        (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-        != (
-            after.st_dev,
-            after.st_ino,
-            after.st_size,
-            after.st_mtime_ns,
-            after.st_ctime_ns,
-        )
-        or len(data) != info.st_size
-        or hashlib.sha256(data).hexdigest() != expected_sha256
-    ):
-        raise ValueError("wheel changed or digest mismatch")
-    _verify_contents(data)
-    return expected_sha256
-
-
-def _verify_contents(data: bytes) -> None:
-    import io
-
-    with zipfile.ZipFile(io.BytesIO(data)) as wheel:
-        members = wheel.infolist()
-        names = [member.filename for member in members]
-        if (
-            len(names) > 10000
-            or sum(member.file_size for member in members) > 64 * 1024 * 1024
-            or any(member.file_size > 16 * 1024 * 1024 for member in members)
-            or any(stat.S_ISLNK(member.external_attr >> 16) for member in members)
-            or len(names) != len(set(names))
-            or "dispatch_core/cli.py" not in names
-            or "dispatch_core/host_lease/process_group.py" not in names
-            or any(
-                not (
-                    name.startswith("dispatch_core/")
-                    or name.startswith("dispatch_core-")
-                    and ".dist-info/" in name
-                )
-                or name.endswith((".pyc", ".pyo"))
-                or "\\" in name
-                or ".." in PurePosixPath(name).parts
-                for name in names
-            )
-        ):
-            raise ValueError("wheel content mismatch")
-        metadata = [name for name in names if name.endswith(".dist-info/METADATA")]
-        if len(metadata) != 1 or any(
-            line.startswith(b"Requires-Dist:")
-            for line in wheel.read(metadata[0]).splitlines()
-        ):
-            raise ValueError("wheel has runtime dependencies")
 
 
 def private_json(path: Path) -> dict[str, object]:
@@ -309,7 +242,7 @@ def _supervise(argv: list[str], *, home: Path) -> tuple[int, bytes]:
     """Run a fixed local tool with bounded capture and verified group retirement."""
     import tempfile
 
-    from .host_lease.process_group import run_group
+    from verified_tooling.process.process_group import run_group
 
     env = {
         "PATH": "/usr/bin:/bin",
@@ -361,44 +294,63 @@ def run_tool(argv: list[str], *, home: Path) -> bytes:
     return result
 
 
-def _verify_installed(python: Path, wheel: Path, *, home: Path) -> None:
-    """Verify installed package bytes and dependency-free distribution metadata."""
-    import zipfile
+def _verify_installed(
+    python: Path, wheel: Path, tooling_wheel: Path, *, home: Path
+) -> None:
+    """Require both distributions, their exact metadata and all package bytes."""
+    import json
 
     probe = (
-        "import importlib.metadata as m,pathlib,dispatch_core; "
-        'assert not (m.distribution("dispatch-core").requires or []); '
-        "print(pathlib.Path(dispatch_core.__file__).resolve().parent)"
+        "import importlib.metadata as m,json,pathlib,dispatch_core,verified_tooling.process; "
+        f"assert m.distribution('dispatch-core').requires == {wheel_requirements(tooling=False)!r}; "
+        f"assert m.distribution('verified-tooling').requires == {wheel_requirements(tooling=True)!r}; "
+        "print(json.dumps([str(pathlib.Path(dispatch_core.__file__).resolve().parent),str(pathlib.Path(verified_tooling.__file__).resolve().parent)]))"
     )
-    location = Path(
-        run_tool([str(python), "-I", "-B", "-c", probe], home=home).decode().strip()
+    locations = strings(
+        json.loads(run_tool([str(python), "-I", "-B", "-c", probe], home=home))
     )
-    if not location.is_relative_to(python.parent.parent.resolve(strict=True)):
-        raise ValueError("installed module outside selected environment")
-    with zipfile.ZipFile(wheel) as archive:
-        for name in archive.namelist():
-            if not name.startswith("dispatch_core/") or name.endswith("/"):
-                continue
-            relative = Path(name).relative_to("dispatch_core")
-            if ".." in relative.parts:
-                raise ValueError("invalid wheel member")
-            target = location / relative
-            info = target.lstat()
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or target.resolve(strict=True) != target
-                or target.read_bytes() != archive.read(name)
-            ):
-                raise ValueError("installed module differs from pinned wheel")
+    if len(locations) != 2:
+        raise ValueError("invalid installed package locations")
+    for archive_path, package, raw_location in zip(
+        (wheel, tooling_wheel),
+        ("dispatch_core", "verified_tooling"),
+        locations,
+        strict=True,
+    ):
+        location = Path(raw_location)
+        if not location.is_relative_to(python.parent.parent.resolve(strict=True)):
+            raise ValueError("installed module outside selected environment")
+        with zipfile.ZipFile(archive_path) as archive:
+            for name in archive.namelist():
+                if not name.startswith(package + "/") or name.endswith("/"):
+                    continue
+                relative = Path(name).relative_to(package)
+                if ".." in relative.parts:
+                    raise ValueError("invalid wheel member")
+                target = location / relative
+                info = target.lstat()
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or target.resolve(strict=True) != target
+                    or target.read_bytes() != archive.read(name)
+                ):
+                    raise ValueError("installed module differs from pinned wheel")
 
 
 def stage_environment(
-    layout_value: Layout, wheel: Path, digest: str, revision: str, bootstrap: Path
+    layout_value: Layout,
+    wheel: Path,
+    digest: str,
+    revision: str,
+    bootstrap: Path,
+    tooling_wheel: Path,
+    tooling_digest: str,
 ) -> Path:
     """Stage a pinned, offline environment; never switch a live service."""
     import tempfile
 
     verify_wheel(wheel, digest)
+    verify_wheel(tooling_wheel, tooling_digest, tooling=True)
     if re.fullmatch(r"[0-9a-f]{40}", revision) is None or not revision.strip("0"):
         raise ValueError("full source revision required")
     if not bootstrap.is_absolute() or not bootstrap.is_file():
@@ -424,23 +376,41 @@ def stage_environment(
     if final.exists() or final.is_symlink():
         marker = private_json(final / "install.json")
         if marker != {
-            "schema": "dispatch-install-v1",
+            "schema": "dispatch-install-v2",
             "revision": revision,
             "wheel_sha256": digest,
+            "tooling_sha256": tooling_digest,
         }:
             raise ValueError("existing environment identity mismatch")
-        _verify_installed(final / "bin/python", wheel, home=layout_value.data)
+        _verify_installed(
+            final / "bin/python", wheel, tooling_wheel, home=layout_value.data
+        )
         return final
     with tempfile.TemporaryDirectory(prefix=".stage-", dir=versions) as temp:
         pinned = Path(temp) / wheel.name
         pinned.write_bytes(wheel.read_bytes())
         pinned.chmod(0o600)
         verify_wheel(pinned, digest)
+        pinned_tooling = Path(temp) / tooling_wheel.name
+        pinned_tooling.write_bytes(tooling_wheel.read_bytes())
+        pinned_tooling.chmod(0o600)
+        verify_wheel(pinned_tooling, tooling_digest, tooling=True)
         _stage_version(
-            Path(temp), pinned, digest, revision, bootstrap, layout_value.data, final
+            Path(temp),
+            pinned,
+            digest,
+            revision,
+            bootstrap,
+            layout_value.data,
+            final,
+            pinned_tooling,
+            tooling_digest,
         )
-    _verify_installed(final / "bin/python", wheel, home=layout_value.data)
+    _verify_installed(
+        final / "bin/python", wheel, tooling_wheel, home=layout_value.data
+    )
     verify_wheel(wheel, digest)
+    verify_wheel(tooling_wheel, tooling_digest, tooling=True)
     return final
 
 
@@ -452,6 +422,8 @@ def _stage_version(
     bootstrap: Path,
     home: Path,
     final: Path,
+    tooling_wheel: Path,
+    tooling_digest: str,
 ) -> None:
     import json
 
@@ -472,13 +444,13 @@ def _stage_version(
             str(python),
             "install",
             "--no-index",
-            "--no-deps",
             "--no-compile",
             str(wheel),
+            str(tooling_wheel),
         ],
         home=home,
     )
-    _verify_installed(python, wheel, home=home)
+    _verify_installed(python, wheel, tooling_wheel, home=home)
     from .installed import headless_launcher, launcher
 
     publish_file(stage / "bin/dispatch", launcher(final), 0o700)
@@ -487,9 +459,10 @@ def _stage_version(
     marker_path.write_text(
         json.dumps(
             {
-                "schema": "dispatch-install-v1",
+                "schema": "dispatch-install-v2",
                 "revision": revision,
                 "wheel_sha256": digest,
+                "tooling_sha256": tooling_digest,
             },
             sort_keys=True,
         ),
@@ -641,12 +614,16 @@ def _install(
     revision: str,
     *,
     bootstrap: Path,
+    tooling_wheel: Path,
+    tooling_digest: str,
     xdg: dict[str, str] | None = None,
 ) -> str:
     """Stage and register one stopped user service, preserving prior journals."""
     paths = _prepare_paths(home, platform, xdg)
     previous = _existing_manifest(paths)
-    final = stage_environment(paths, wheel, digest, revision, bootstrap)
+    final = stage_environment(
+        paths, wheel, digest, revision, bootstrap, tooling_wheel, tooling_digest
+    )
     if platform == "darwin" and (paths.config / "headless.json").exists():
         from .installed import verify_headless_launcher
 
@@ -795,11 +772,22 @@ def status(
     ):
         raise ValueError("installed environment identity differs")
     marker = private_json(paths.data / "versions" / digest / "install.json")
-    if marker != {
+    old_marker = {
         "schema": "dispatch-install-v1",
         "revision": revision,
         "wheel_sha256": digest,
-    }:
+    }
+    new_marker = {
+        "schema": "dispatch-install-v2",
+        "revision": revision,
+        "wheel_sha256": digest,
+        "tooling_sha256": marker.get("tooling_sha256"),
+    }
+    if marker != old_marker and (
+        marker != new_marker
+        or not isinstance(marker.get("tooling_sha256"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", str(marker.get("tooling_sha256"))) is None
+    ):
         raise ValueError("installed environment marker differs")
     files = managed_files(
         home, platform, paths, current / "bin/python", paths.data / "versions" / digest
@@ -893,6 +881,8 @@ def install(
     revision: str,
     *,
     bootstrap: Path,
+    tooling_wheel: Path,
+    tooling_digest: str,
     xdg: dict[str, str] | None = None,
     agent_profile: Path | None = None,
 ) -> str:
@@ -916,7 +906,15 @@ def install(
         raise ValueError("state directory must be private")
     with installation_lock(paths.state):
         return _install(
-            home, platform, wheel, digest, revision, bootstrap=bootstrap, xdg=xdg
+            home,
+            platform,
+            wheel,
+            digest,
+            revision,
+            bootstrap=bootstrap,
+            tooling_wheel=tooling_wheel,
+            tooling_digest=tooling_digest,
+            xdg=xdg,
         )
 
 
@@ -940,6 +938,8 @@ def main() -> None:
     create = sub.add_parser("install")
     create.add_argument("--wheel", type=Path, required=True)
     create.add_argument("--sha256", required=True)
+    create.add_argument("--tooling-wheel", type=Path, required=True)
+    create.add_argument("--tooling-sha256", required=True)
     create.add_argument("--revision", required=True)
     create.add_argument("--agent-profile", type=Path)
     sub.add_parser("status")
@@ -960,6 +960,8 @@ def main() -> None:
             args.sha256,
             args.revision,
             bootstrap=Path(sys.executable),
+            tooling_wheel=args.tooling_wheel,
+            tooling_digest=args.tooling_sha256,
             xdg=xdg,
             agent_profile=args.agent_profile,
         )

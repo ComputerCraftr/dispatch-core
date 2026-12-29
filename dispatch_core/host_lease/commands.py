@@ -3,6 +3,6 @@
 
 import subprocess as process
 
-from . import process_group as groups
+from verified_tooling.process import process_group as groups
 
 __all__ = ["process", "groups"]

@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "dispatch-core"
 version = "0.1.0"
 requires-python = ">=3.12"
+dependencies = ["verified-tooling==0.1.0"]
 license = "BSD-3-Clause"
 description = "Standalone service for durable task notifications and authenticated receipt transport"
 
