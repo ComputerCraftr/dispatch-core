@@ -782,6 +782,30 @@ def _rollback(
         publish_file(marker_path, old_marker, 0o600)
 
 
+def firewall_status(home: Path, python: Path) -> str:
+    """Report the Application Firewall decision without modifying any rules."""
+    try:
+        code, output = _supervise(
+            [
+                "/usr/libexec/ApplicationFirewall/socketfilterfw",
+                "--getappblocked",
+                str(python),
+            ],
+            home=home,
+        )
+    except (OSError, TimeoutError, ValueError):
+        return "unknown: check the macOS incoming connections prompt"
+    message = output.strip()
+    if (
+        code == 0
+        and message == f"Incoming connection to {python} is permitted.".encode()
+    ):
+        return "permitted"
+    return (
+        "user approval may be needed: check macOS Firewall for the installed receiver"
+    )
+
+
 def status(
     home: Path, platform: str, *, xdg: dict[str, str] | None = None
 ) -> dict[str, object]:
@@ -821,6 +845,9 @@ def status(
         "revision": revision,
         "wheel_sha256": digest,
         "service_state": "not_checked",
+        "incoming_connections": firewall_status(home, current / "bin/python")
+        if platform == "darwin"
+        else "not applicable",
     }
 
 

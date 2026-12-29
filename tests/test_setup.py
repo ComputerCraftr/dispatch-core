@@ -28,6 +28,35 @@ class SetupTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name).resolve()
 
+    def test_firewall_preflight_is_read_only_and_requires_an_exact_answer(self) -> None:
+        from unittest.mock import patch
+
+        from dispatch_core.setup import firewall_status
+
+        tool = self.home / "receiver/bin/python"
+        expected = f"Incoming connection to {tool} is permitted.".encode()
+        with patch(
+            "dispatch_core.setup._supervise", return_value=(0, expected)
+        ) as check:
+            self.assertEqual(firewall_status(self.home, tool), "permitted")
+            check.assert_called_once_with(
+                [
+                    "/usr/libexec/ApplicationFirewall/socketfilterfw",
+                    "--getappblocked",
+                    str(tool),
+                ],
+                home=self.home,
+            )
+        for response in [
+            (0, b"Incoming connection to something else is permitted."),
+            (0, b"blocked"),
+            (1, expected),
+        ]:
+            with patch("dispatch_core.setup._supervise", return_value=response):
+                self.assertIn("approval", firewall_status(self.home, tool))
+        with patch("dispatch_core.setup._supervise", side_effect=FileNotFoundError):
+            self.assertIn("unknown", firewall_status(self.home, tool))
+
     def test_documented_paths_and_private_creation(self) -> None:
         linux = layout(self.home, "linux")
         self.assertEqual(linux.data, self.home / ".local/share/dispatch-core")
@@ -164,7 +193,8 @@ class SetupTests(unittest.TestCase):
             venv.EnvBuilder(
                 with_pip=False, symlinks=False, system_site_packages=False
             ).create(local)
-            interpreter = local / "bin/python"
+            # Nested venv resolves its base using the invoking executable name.
+            interpreter = local / "bin" / Path(sys.executable).name
             self.assertFalse(interpreter.is_symlink())
             interpreter.chmod(0o700)
             # Expose only the invoking installer package to this private copy.

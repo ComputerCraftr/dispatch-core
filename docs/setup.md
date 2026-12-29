@@ -4,6 +4,18 @@
 
 Provide the owner-only `receive.json` or `worker.json` and initialize its referenced journals before installation. The installer checks both configurations when present. On macOS the files live under `~/Library/Application Support/dispatch-core`; on Linux they live under XDG data, config and state roots, defaulting to `~/.local/share`, `~/.config` and `~/.local/state`. Absolute, owner-controlled XDG overrides are accepted. Linux selects either the preexisting `~/service/dispatch-core` runit link or a desktop autostart entry, never both. The installer writes registration files but does not start or restart services.
 
+## Incoming connections on macOS
+
+Run `python -B -m dispatch_core.setup status` after registration. The
+`incoming_connections` field reports the read-only Application Firewall query
+for the installed Python executable. Review the macOS prompt for that exact
+receiver. A runtime change may require a fresh decision. Setup never modifies
+firewall rules. An allowed result establishes neither peer reachability nor a
+successful TLS handshake. Verify the authenticated receipt before treating a
+remote task as complete.
+
+## Upgrade and removal
+
 Before upgrade or uninstall, stop and unregister the service with the relevant user supervisor. The installer refuses an active or unknown supervisor, live or uncertain journal state, unmanaged changes, or another installer. It holds the journal write locks across the switch and restores the previous registration on a switch failure. Journals, configs and staged versions are retained. `python -m dispatch_core.setup status` checks the registration and reports `service_state: not_checked`; `python -m dispatch_core.setup uninstall` removes only the managed registration after the same stopped and quiescent checks.
 
 Wake is separate from the worker and receiver. Agent applications are not required by generic setup. An explicitly selected coordinator profile must validate its trusted executable and exact conversation before setup changes anything. No agent bootstrap or proprietary installation is performed by this installer.
