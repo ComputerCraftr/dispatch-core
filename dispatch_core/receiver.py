@@ -215,6 +215,17 @@ def serve(config_path: Path) -> None:
                 journal, cfg["peer_pin"], key, spec["lane"], Path(spec["authority"])
             ),
         )
+    for review in cfg.get("source_reviews", []):
+        from .review import handler as review_handler
+
+        spec = fields(review, {"journal", "authority"})
+        if Path(spec["journal"]) not in journals:
+            raise ValueError("unapproved review journal")
+        handlers += (
+            review_handler(
+                Path(spec["journal"]), cfg["peer_pin"], key, Path(spec["authority"])
+            ),
+        )
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.minimum_version = ssl.TLSVersion.TLSv1_3
     tls.verify_mode = ssl.CERT_REQUIRED

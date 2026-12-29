@@ -265,3 +265,29 @@ verified producer beside its authority under `.accepted` and atomically
 updates the active kind before replying. Resume submissions after the
 worker has installed its matching binding and resumed discovery.
 Keep the old service and policy available for rollback until then.
+
+## Return a source bundle for review
+
+The receiver accepts review bundles only from its pinned peer. Each
+`source_reviews` entry selects an existing route `journal` and the absolute
+path of an operator-owned `authority` file. Both hosts independently approve
+the project name, base and candidate commit IDs. The sender discovers the
+receiver’s pin, generation, allowed paths and size bound through a fresh
+authenticated challenge. Local repository paths stay private. Each uses its own absolute repository
+path. Keep the policy private and remove the receiver approval to revoke it.
+
+The sender uses only `project`, `base`, `source` and `repository`. The receiver uses `project`, `base`, `source`, `pin`, `generation`,
+`repository` and `paths`. Use a single-head Git v2 bundle with the exact base
+as prerequisite, at most 256 KiB. Use the installed interpreter, an existing
+private connection configuration and a private spool directory.
+
+```sh
+"$PYTHON" -IB -m dispatch_core.review "$LOCAL_APPROVAL" "$BUNDLE" send "$CONNECTION" "$SPOOL"
+"$PYTHON" -IB -m dispatch_core.review "$POLICY" "$NEW_FILE" extract "$JOURNAL"
+```
+
+Run the first command on the sender and the second on the receiving host.
+Retry lost acknowledgements with the identical bundle. A successful return
+confirms durable review intake only. Extraction refuses an existing output
+path. Neither operation creates a ref, runs submitted code, updates a
+worktree, satisfies a test gate or authorizes publication.
