@@ -611,6 +611,17 @@ def _loop(config: Path, settings: Settings) -> None:
     beats: dict[str, tuple[threading.Event, threading.Thread]] = {}
     fatal = threading.Event()
     delay = settings.poll_seconds
+    status_config = setup.private_json(config)
+    status_enabled = status_config.get("peer_status") is True
+    bindings: dict[str, str] = {}
+    if status_enabled:
+        from . import control
+
+        bindings = {
+            lane: cli.target_binding(settings.worker_config, lane)
+            for lane in settings.lanes
+        }
+        control.announce(journal, str(status_config["local_pin"]), bindings)
     try:
         while True:
             if fatal.is_set():
@@ -640,6 +651,17 @@ def _loop(config: Path, settings: Settings) -> None:
                 delay = settings.poll_seconds
             else:
                 delay = min(settings.max_backoff_seconds, delay * 1.5)
+            if status_enabled:
+                from . import control
+
+                try:
+                    control.exchange(config, journal)
+                except OSError:
+                    pass
+                except ValueError as error:
+                    if str(error) != "truncated receipt":
+                        raise
+                control.observe(journal, bindings)
             fatal.wait(random.SystemRandom().uniform(delay * 0.8, delay))
     finally:
         for stop, _ in beats.values():

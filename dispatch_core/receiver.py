@@ -42,7 +42,20 @@ def handler(rule: dict[str, Any], key: bytes) -> Handler:
     if rule["kind"] == "routes":
         from .routing import handler as routes
 
-        return routes(Path(rule["journal"]), rule["lanes"], key, rule["peer_pin"])
+        route = routes(Path(rule["journal"]), rule["lanes"], key, rule["peer_pin"])
+        if rule.get("peer_status") is not True:
+            return route
+        from . import control
+
+        def multiplex(packet: bytes) -> bytes:
+            if packet.startswith(control.PREFIX):
+                journal = Path(rule["journal"])
+                reply = control.respond(journal, rule["peer_pin"], key, packet)
+                control.observe(journal, {})
+                return reply
+            return route(packet)
+
+        return multiplex
     if rule["kind"] == "pull":
         return assignment(
             Path(rule["journal"]),
