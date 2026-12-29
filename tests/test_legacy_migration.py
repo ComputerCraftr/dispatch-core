@@ -145,6 +145,84 @@ class LegacyMigrationTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 workloads.verify_renewal(old, altered, report, self.peer)
 
+    def test_nonce_renewal_uses_only_fingerprint_bound_legacy_path(self) -> None:
+        raw = dict(self.raw, cwd="/tmp/other-working-directory")
+        binding = workloads.fingerprint([self.lane, raw])
+        _, _, templates = legacy_migration.inspect(self.lane, raw, binding)
+        old = dict(self.contract)
+        old["executor"] = workloads.capability_fingerprint(
+            templates,
+            self.report["project"],
+            self.report["runtime"],
+            {k: self.report["package"] for k in templates},
+        )
+        fresh = dict(old)
+        fresh.pop("executor")
+        fresh["revision"] = 2
+        policy = {
+            "peer": self.peer,
+            "previous_package": self.report["package"],
+            "package": "1" * 64,
+            "release": self.report["release"],
+            "templates": "authenticated-legacy-v1",
+            "contract": fresh,
+        }
+        report = {k: self.report[k] for k in ("peer", "release", "project", "runtime")}
+        report["package"] = policy["package"]
+        report["templates"] = templates
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            previous, producer, active, authority = (
+                root / n
+                for n in ("old.json", "producer.json", "active.json", "authority.json")
+            )
+            source = {"contract_sha256": workloads.fingerprint(old)}
+            for path, value in (
+                (previous, old),
+                (producer, source),
+                (active, source),
+                (
+                    authority,
+                    {
+                        "previous": str(previous),
+                        "producer": str(producer),
+                        "active": str(active),
+                        "policy": policy,
+                    },
+                ),
+            ):
+                setup.publish_file(path, routing.encode(value), 0o600)
+            with (
+                patch.object(
+                    workloads, "installed_digest", return_value=policy["release"]
+                ),
+                patch.object(
+                    renewal, "_materialize", return_value={"stage": "renewed"}
+                ),
+            ):
+                serve = renewal.handler(
+                    root / "journal.sqlite", self.peer, b"key", self.lane, authority
+                )
+
+                def packet(value: dict[str, Any]) -> bytes:
+                    challenge = json.loads(
+                        serve(
+                            renewal.HELLO
+                            + routing.encode({"lane": self.lane, "nonce": "9" * 64})
+                        )[32:]
+                    )["nonce"]
+                    return renewal.REGISTER + routing.encode(
+                        {"lane": self.lane, "nonce": challenge, "report": value}
+                    )
+
+                bad = copy.deepcopy(report)
+                bad["templates"]["argv"][5] = "/different"
+                with self.assertRaises(ValueError):
+                    serve(packet(bad))
+                accepted = json.loads(serve(packet(report))[32:])
+                self.assertEqual(accepted["revision"], 2)
+                self.assertEqual(setup.private_json(active), {"stage": "renewed"})
+
     def test_exact_binding_and_registration(self) -> None:
         self.assertEqual(
             legacy_migration.verify(
@@ -349,7 +427,15 @@ class LegacyMigrationTests(unittest.TestCase):
     def test_ordinary_renewal_keeps_original_report_schema(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            old = {"lane": self.lane, "revision": 1}
+            old = {
+                "lane": self.lane,
+                "revision": 1,
+                "inputs": {
+                    "origin": "origin",
+                    "anchor": "anchor",
+                    "selection": "selection",
+                },
+            }
             contract = root / "old.json"
             worker = root / "worker.json"
             config = root / "config.json"

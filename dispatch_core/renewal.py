@@ -12,7 +12,16 @@ import time
 from pathlib import Path
 from typing import Any, cast
 
-from . import database, legacy_migration, routing, sender, setup, transport, workloads
+from . import (
+    database,
+    derived_enrollment,
+    legacy_migration,
+    routing,
+    sender,
+    setup,
+    transport,
+    workloads,
+)
 from .fields import fields, pairs
 
 HELLO = b"dispatch-capability-challenge-v1:"
@@ -157,28 +166,112 @@ def _accept_legacy(
     return raw
 
 
+def _accept_stage(
+    journal: Path,
+    peer: str,
+    lane: str,
+    authority: Path,
+    trusted: dict[str, Any],
+    previous: dict[str, Any],
+    policy: dict[str, Any],
+    value: object,
+) -> bytes:
+    """Register one owner-approved stage lane from a live prior registration."""
+    rule = fields(
+        policy, {"schema", "release", "shell", "registered_lane", "registered_revision"}
+    )
+    if (
+        rule["schema"] != "dispatch-derived-stage-v1"
+        or previous["lane"] != rule["registered_lane"]
+        or type(rule["registered_revision"]) is not int
+        or previous["revision"] != rule["registered_revision"]
+    ):
+        raise ValueError("invalid derived stage policy")
+    report = fields(value, {"peer", "release", "project", "runtime", "package"})
+    if report["release"] != rule["release"]:
+        raise ValueError("derived stage release changed")
+    original = setup.private_json(Path(str(trusted["producer"])))
+    if original["contract_sha256"] != workloads.fingerprint(previous):
+        raise ValueError("wrong registered producer")
+    workloads.resolve(previous["lane"], original, producer=True)
+    from verified_tooling.git_support.source_revision import Repository
+
+    source_template, _ = derived_enrollment.stage_templates("DISPATCH_PARAMETERS_FILE")
+    source_project = Path(str(trusted["stage_project"]))
+    inputs = workloads.contract_inputs(rule["shell"]["inputs"])
+    Repository(source_project, inputs["origin"], inputs["anchor"])
+    source = original | {
+        "capability": "candidate-stage-v1",
+        "project": str(source_project),
+        **source_template,
+    }
+    producer = workloads.capability_digest(
+        source_template, Path(str(original["runtime"])), source_project
+    )
+    with database.transaction(journal) as db:
+        row = db.execute(
+            "SELECT peer,lane,revision,binding,measurement FROM registrations WHERE peer=? AND lane=?",
+            (peer, previous["lane"]),
+        ).fetchone()
+    contract = derived_enrollment.derive(
+        previous, rule["shell"], report, row, peer, producer
+    )
+    if contract["lane"] != lane:
+        raise ValueError("wrong derived lane")
+    fresh = _materialize(source, contract, producer=True)
+    raw = routing.encode(contract)
+    if len(raw) > 8160:
+        raise ValueError("oversized registration reply")
+    active = Path(str(trusted["active"]))
+    if active in (Path(str(trusted["producer"])), Path(str(original["contract"]))):
+        raise ValueError("derived lane cannot replace existing producer")
+    with database.transaction(journal) as db:
+        current = db.execute(
+            "SELECT peer,lane,revision,binding,measurement FROM registrations WHERE peer=? AND lane=?",
+            (peer, previous["lane"]),
+        ).fetchone()
+        if current != row:
+            raise ValueError("prior installation registration changed")
+        old = db.execute(
+            "SELECT revision,binding,measurement FROM registrations WHERE peer=? AND lane=?",
+            (peer, lane),
+        ).fetchone()
+        desired = (
+            contract["revision"],
+            workloads.fingerprint(contract),
+            workloads.fingerprint(report),
+        )
+        if old and old != desired:
+            raise ValueError("conflicting derived registration")
+        if old is None:
+            db.execute(
+                "INSERT INTO registrations VALUES(?,?,?,?,?)", (peer, lane, *desired)
+            )
+    _pin(authority.with_suffix(".accepted"), routing.encode(fresh))
+    _pin(active, routing.encode(fresh))
+    return raw
+
+
 def handler(
     journal: Path, peer: str, key: bytes, lane: str, authority: Path
 ) -> transport.Handler:
     """Only one outstanding, single-use challenge per installed peer and lane."""
     routing.lanes([lane])
     trusted = setup.private_json(authority)
-    previous = setup.private_json(Path(str(trusted["previous"])))
     policy = trusted["policy"]
     if not isinstance(policy, dict):
         raise ValueError("invalid renewal policy")
     policy = cast(dict[str, Any], policy)
     legacy = policy.get("schema") == "dispatch-legacy-source-migration-v1"
-    if not legacy:
+    derived = policy.get("schema") == "dispatch-derived-stage-v1"
+    if not legacy and not derived:
         policy = fields(
             policy,
             {"peer", "previous_package", "package", "release", "templates", "contract"},
         )
-    if (
-        previous["lane"] != lane
-        or peer != policy["peer"]
-        or policy["release"] != workloads.installed_digest("dispatch_core")
-    ):
+    if (not derived and peer != policy["peer"]) or policy[
+        "release"
+    ] != workloads.installed_digest("dispatch_core"):
         raise ValueError("wrong authority for installed release")
     challenge: tuple[str, float] | None = None
 
@@ -204,7 +297,27 @@ def handler(
                 or time.monotonic() >= pending[1]
             ):
                 raise ValueError("stale registration")
-            if legacy:
+            if derived:
+                registered_producer = setup.private_json(Path(str(trusted["producer"])))
+                previous = setup.private_json(
+                    Path(str(registered_producer["contract"]))
+                )
+            else:
+                previous = setup.private_json(Path(str(trusted["previous"])))
+            if not derived and previous["lane"] != lane:
+                raise ValueError("wrong predecessor lane")
+            if derived:
+                raw = _accept_stage(
+                    journal,
+                    peer,
+                    lane,
+                    authority,
+                    trusted,
+                    previous,
+                    policy,
+                    data["report"],
+                )
+            elif legacy:
                 raw = _accept_legacy(
                     journal,
                     peer,
@@ -216,10 +329,25 @@ def handler(
                     data["report"],
                 )
             else:
+                report_fields = {"peer", "release", "project", "runtime", "package"}
+                legacy_templates = policy["templates"] == "authenticated-legacy-v1"
                 report = fields(
-                    data["report"], {"peer", "release", "project", "runtime", "package"}
+                    data["report"],
+                    report_fields | ({"templates"} if legacy_templates else set()),
                 )
-                contract = workloads.verify_renewal(previous, policy, report, peer)
+                checked_policy = policy
+                if legacy_templates:
+                    templates = fields(report.pop("templates"), {"argv", "validator"})
+                    if not workloads.separate_repo(
+                        templates,
+                        workloads.contract_inputs(previous["inputs"]),
+                        local=False,
+                    ):
+                        raise ValueError("invalid authenticated legacy templates")
+                    checked_policy = policy | {"templates": templates}
+                contract = workloads.verify_renewal(
+                    previous, checked_policy, report, peer
+                )
                 producer = setup.private_json(Path(str(trusted["producer"])))
                 if producer["contract_sha256"] != workloads.fingerprint(previous):
                     raise ValueError("unbound producer")
@@ -301,6 +429,11 @@ def renew(config: Path, lane: str) -> None:
         runtime=routing.digest(Path(sys.executable).read_bytes()),
         package=workloads.installed_digest(package),
     )
+    templates = {"argv": local["argv"], "validator": local["validator"]}
+    if workloads.separate_repo(
+        templates, workloads.contract_inputs(previous["inputs"])
+    ):
+        report["templates"] = templates
     contract = _exchange(config, lane, report)
     for key in ("schema", "caps", "lane", "capability", "exclusive", "priority"):
         if previous[key] != contract[key]:
@@ -316,6 +449,59 @@ def renew(config: Path, lane: str) -> None:
         or old["anchor"] != new["anchor"]
     ):
         raise ValueError("wrong renewal authority")
+    targets[lane] = _materialize(local, contract, producer=False)
+    if routing.encode(setup.private_json(worker)) != before:
+        raise ValueError("worker settings changed")
+    _publish(worker, routing.encode(data))
+
+
+def enroll_stage(
+    config: Path, lane: str, registered_lane: str, shell_path: Path
+) -> None:
+    """Enroll an approved stage lane without replacing existing worker targets."""
+    cfg = setup.private_json(config)
+    if lane not in routing.lanes(cfg["lanes"]) or lane == registered_lane:
+        raise ValueError("unapproved derived lane")
+    worker = Path(str(cfg["worker_config"]))
+    data = setup.private_json(worker)
+    before = routing.encode(data)
+    targets = data["targets"]
+    if not isinstance(targets, dict):
+        raise ValueError("invalid targets")
+    targets = cast(dict[str, Any], targets)
+    if lane in targets or registered_lane not in targets:
+        raise ValueError("derived lane already present or prior lane missing")
+    original = cast(dict[str, Any], targets[registered_lane])
+    workloads.resolve(registered_lane, original, producer=False)
+    previous = setup.private_json(Path(str(original["contract"])))
+    if original["runtime"] != sys.executable:
+        raise ValueError("registered lane belongs to another installation")
+    shell = setup.private_json(shell_path)
+    project = Path(str(original["project"]))
+    if project.resolve(strict=True) != project or not project.is_dir():
+        raise ValueError("invalid registered project")
+    report = dict(
+        peer=cfg["local_pin"],
+        release=workloads.installed_digest("dispatch_core"),
+        project=routing.digest(str(project).encode()),
+        runtime=routing.digest(Path(sys.executable).read_bytes()),
+        package=workloads.installed_digest("verified_tooling"),
+    )
+    contract = _exchange(config, lane, report)
+    row = (
+        report["peer"],
+        registered_lane,
+        previous["revision"],
+        workloads.fingerprint(previous),
+        workloads.fingerprint(report),
+    )
+    expected = derived_enrollment.derive(
+        previous, shell, report, row, str(report["peer"]), contract["producer"]
+    )
+    if contract != expected or contract["lane"] != lane:
+        raise ValueError("derived contract differs from local approval")
+    _, templates = derived_enrollment.stage_templates("DISPATCH_PARAMETERS_FILE")
+    local = original | {"capability": "candidate-stage-v1", **templates}
     targets[lane] = _materialize(local, contract, producer=False)
     if routing.encode(setup.private_json(worker)) != before:
         raise ValueError("worker settings changed")

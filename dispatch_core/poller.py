@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import cast
 
 from . import cli, database, lease_guard, routing, sender, setup
+from .fields import fields
 from .worker import Worker
 
 
@@ -730,6 +731,29 @@ def migrate_lane(config: Path, lane: str) -> None:
         renewal.migrate_legacy(config, lane, binding)
 
 
+def enroll_stage_lane(config: Path, lane: str) -> None:
+    """Enroll one explicitly approved stage lane while the poller is stopped."""
+    from . import renewal
+
+    settings = read_settings(config)
+    enrollments = setup.private_json(config).get("stage_enrollments", {})
+    if not isinstance(enrollments, dict) or lane not in settings.lanes:
+        raise ValueError("invalid derived enrollment lanes")
+    entry = fields(
+        cast(dict[str, object], enrollments).get(lane), {"registered_lane", "policy"}
+    )
+    registered = entry["registered_lane"]
+    policy = entry["policy"]
+    if not isinstance(registered, str) or not isinstance(policy, str):
+        raise ValueError("invalid derived enrollment policy")
+    with exclusive(settings):
+        journal = settings.spool / "poller.sqlite"
+        if any(item.lane in (lane, registered) for item in pending(journal)):
+            raise ValueError("pending offers block capability enrollment")
+        require_drained_lane(settings.worker_config, registered)
+        renewal.enroll_stage(config, lane, registered, Path(policy))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, required=True)
@@ -737,11 +761,14 @@ def main() -> None:
     options = parser.add_mutually_exclusive_group()
     options.add_argument("--run-one")
     options.add_argument("--migrate-lane")
+    options.add_argument("--enroll-stage-lane")
     options.add_argument("--reconcile-only", action="store_true")
     args = parser.parse_args()
     if args.lease_fd is not None and args.run_one is None:
         raise ValueError("lease channel requires a single child")
-    if args.migrate_lane is not None:
+    if args.enroll_stage_lane is not None:
+        enroll_stage_lane(args.config, args.enroll_stage_lane)
+    elif args.migrate_lane is not None:
         migrate_lane(args.config, args.migrate_lane)
     elif args.reconcile_only:
         print(json.dumps(reconcile_only(args.config), sort_keys=True))

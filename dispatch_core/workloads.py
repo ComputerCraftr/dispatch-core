@@ -307,7 +307,7 @@ def verify_renewal(
         contract_inputs(new["inputs"]),
     )
     templates = fields(rules["templates"], {"argv", "validator"})
-    legacy = set(old_inputs) == {"origin", "anchor"} and _separate_repo(
+    legacy = set(old_inputs) == {"origin", "anchor"} and separate_repo(
         templates, old_inputs, local=False
     )
     if (
@@ -332,7 +332,7 @@ def verify_renewal(
     return {**new, "executor": identity(rules["package"])}
 
 
-def _separate_repo(
+def separate_repo(
     templates: dict[str, object], inputs: dict[str, str], *, local: bool = True
 ) -> bool:
     """Admit only fixed source-audit templates with a literal canonical repo."""
@@ -400,10 +400,10 @@ def resolve(lane: str, value: object, *, producer: bool) -> dict[str, Any]:
         if not path.is_absolute() or ".." in path.parts:
             raise ValueError("invalid local capability path")
         values[key] = str(path)
-    separate_repo = not producer and _separate_repo(
+    uses_separate_repo = not producer and separate_repo(
         templates, contract_inputs(contract["inputs"])
     )
-    if separate_repo:
+    if uses_separate_repo:
         replacement = {
             "{runtime}": values["runtime"],
             "{origin}": values["origin"],

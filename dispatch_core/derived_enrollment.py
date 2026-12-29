@@ -3,32 +3,15 @@
 
 import json
 import re
-from typing import Any
+from typing import Any, cast
+
+from verified_tooling.git_support.candidate import validate_paths
+from verified_tooling.git_support.candidate_stage import templates as stage_templates
+
+__all__ = ["derive", "stage_templates"]
 
 from . import routing, workloads
 from .fields import fields, pairs
-
-
-def stage_templates() -> tuple[dict[str, list[str]], dict[str, list[str]]]:
-    base = [
-        "{runtime}",
-        "-IB",
-        "-m",
-        "verified_tooling.git_support.candidate_stage",
-        "--repo",
-        "{project}",
-        "--origin",
-        "{origin}",
-        "--anchor",
-        "{anchor}",
-        "--selection",
-        "{selection}",
-    ]
-    worker = [*base, "--input-env", "DISPATCH_PARAMETERS_FILE"]
-    return {"source_argv": base}, {
-        "argv": [*worker, "run"],
-        "validator": [*worker, "validate", "{output}"],
-    }
 
 
 def derive(
@@ -84,10 +67,17 @@ def derive(
         raise ValueError("invalid stage capability")
     old_inputs = workloads.contract_inputs(old["inputs"])
     inputs = workloads.contract_inputs(new["inputs"])
-    if set(inputs) != {"origin", "anchor", "selection"} or any(
-        inputs[k] != old_inputs.get(k) for k in ("origin", "anchor")
+    if (
+        set(inputs) != {"origin", "anchor", "selection"}
+        or inputs["origin"] != old_inputs.get("origin")
+        or re.fullmatch(r"[a-f0-9]{40}", inputs["anchor"]) is None
     ):
         raise ValueError("stage source authority changed")
+    if any(
+        new["caps"][key] > old["caps"][key]
+        for key in ("cpu", "memory", "disk", "timeout")
+    ):
+        raise ValueError("stage caps exceed prior registration")
     selection = json.loads(inputs["selection"], object_pairs_hook=pairs)
     selection = fields(selection, {"role", "paths", "caps"})
     if (
@@ -96,21 +86,20 @@ def derive(
     ):
         raise ValueError("noncanonical stage selection or caps")
     if not isinstance(selection["role"], str) or not re.fullmatch(
-        r"[a-z][a-z0-9-]{0,60}", selection["role"]
+        r"[a-z][a-z0-9-]{1,63}", selection["role"]
     ):
         raise ValueError("invalid stage role")
     paths = selection["paths"]
-    if (
-        not isinstance(paths, list)
-        or not paths
-        or any(
-            not isinstance(p, str) or not p or p.startswith("/") or ".." in p.split("/")
-            for p in paths
-        )
-        or len(set(paths)) != len(paths)
+    if not isinstance(paths, list) or any(not isinstance(p, str) for p in paths):
+        raise ValueError("invalid stage path selection")
+    selected_paths = cast(list[str], paths)
+    validate_paths(tuple(selected_paths))
+    if len(set(selected_paths)) != len(selected_paths) or any(
+        path == "verified_tooling" or path.startswith("verified_tooling/")
+        for path in selected_paths
     ):
         raise ValueError("invalid stage path selection")
-    _, templates = stage_templates()
+    _, templates = stage_templates("DISPATCH_PARAMETERS_FILE")
     executor = workloads.capability_fingerprint(
         templates,
         measured["project"],
