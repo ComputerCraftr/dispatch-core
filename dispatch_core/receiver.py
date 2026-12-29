@@ -215,8 +215,12 @@ def serve(config_path: Path) -> None:
                 journal, cfg["peer_pin"], key, spec["lane"], Path(spec["authority"])
             ),
         )
+    review_prefix = None
     for review in cfg.get("source_reviews", []):
+        from .review import PREFIX
         from .review import handler as review_handler
+
+        review_prefix = PREFIX
 
         spec = fields(review, {"journal", "authority"})
         if Path(spec["journal"]) not in journals:
@@ -251,5 +255,7 @@ def serve(config_path: Path) -> None:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind((local, cfg["port"]))
         listener.listen(4)
-        service = Intake(tls, listener, {cfg["peer_pin"]: handlers})
+        service = Intake(
+            tls, listener, {cfg["peer_pin"]: handlers}, isolated_prefix=review_prefix
+        )
         run_intake(stop, service, journals)

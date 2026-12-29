@@ -10,7 +10,9 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -133,6 +135,56 @@ class ReviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             review.authorize(local, packet, response, self.key)
 
+    def test_pending_review_does_not_block_other_handlers(self) -> None:
+        server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        cert, pin = identity(self.root, "server", server)
+        client_cert, peer = identity(self.root, "client", client)
+        server.verify_mode = ssl.CERT_REQUIRED
+        server.load_verify_locations(cafile=client_cert)
+        client.load_verify_locations(cafile=cert)
+        started = threading.Event()
+        release = threading.Event()
+
+        def gate(data: bytes) -> bytes:
+            if data.startswith(review.PREFIX):
+                started.set()
+                if not release.wait(6):
+                    raise ValueError("timed out waiting for normal lane")
+            return hashlib.sha256(data).digest()
+
+        with socket.socket() as sock, ThreadPoolExecutor(max_workers=1) as executor:
+            sock.bind(("127.0.0.1", 0))
+            sock.listen()
+            with self.assertRaises(ValueError):
+                transport.Intake(server, sock, {peer: (gate,) * 129})
+            service = transport.Intake(
+                server, sock, {peer: (gate,)}, isolated_prefix=review.PREFIX
+            )
+            service.start()
+            try:
+                request = executor.submit(
+                    transport.transmit,
+                    sock.getsockname(),
+                    client,
+                    "server",
+                    pin,
+                    self.packet,
+                )
+                self.assertTrue(started.wait(3))
+                response = transport.transmit(
+                    sock.getsockname(), client, "server", pin, b"regular", timeout=2
+                )
+                self.assertEqual(response, hashlib.sha256(b"regular").digest())
+                self.assertFalse(request.done())
+                release.set()
+                self.assertEqual(
+                    request.result(timeout=3), hashlib.sha256(self.packet).digest()
+                )
+            finally:
+                release.set()
+                service.stop()
+
     def test_tls_lost_ack_and_restarted_intake_commit_once(self) -> None:
         server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -146,7 +198,9 @@ class ReviewTests(unittest.TestCase):
                 sock.bind(("127.0.0.1", 0))
                 sock.listen()
                 handle = review.handler(self.journal, peer, self.key, self.auth)
-                service = transport.Intake(server, sock, {peer: (handle,)})
+                service = transport.Intake(
+                    server, sock, {peer: (handle,)}, isolated_prefix=review.PREFIX
+                )
                 service.start()
                 try:
                     challenge = review.inquiry(self.policy.project)

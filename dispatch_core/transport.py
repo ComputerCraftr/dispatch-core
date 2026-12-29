@@ -43,6 +43,13 @@ def serve_one(
     wake: threading.Event | None = None,
 ) -> bytes:
     """Read one frame and deliver only an exact preconfigured peer/ticket."""
+    options, packet = _request(connection, peers)
+    return _deliver(connection, options, packet, wake)
+
+
+def _request(
+    connection: ssl.SSLSocket, peers: dict[str, tuple[Handler, ...]]
+) -> tuple[tuple[Handler, ...], bytes]:
     cert = connection.getpeercert(binary_form=True)
     if not cert:
         raise ValueError("peer certificate missing")
@@ -53,6 +60,15 @@ def serve_one(
     if not 0 < size <= MAX_PACKET:
         raise ValueError("invalid frame length")
     packet = _read(connection, size)
+    return options, packet
+
+
+def _deliver(
+    connection: ssl.SSLSocket,
+    options: tuple[Handler, ...],
+    packet: bytes,
+    wake: threading.Event | None,
+) -> bytes:
     for option in options:
         try:
             ack = option(packet)
@@ -77,9 +93,17 @@ class Intake:
         context: ssl.SSLContext,
         listener: socket.socket,
         peers: dict[str, tuple[Handler, ...]],
+        *,
+        isolated_prefix: bytes | None = None,
     ) -> None:
         if context.verify_mode != ssl.CERT_REQUIRED or not peers:
             raise ValueError("mutual TLS and peer allowlist required")
+        if any(not options or len(options) > 128 for options in peers.values()):
+            raise ValueError("invalid intake handler count")
+        if isolated_prefix == b"":
+            raise ValueError("empty isolated frame prefix")
+        self.isolated_prefix = isolated_prefix
+        self.verifier: threading.Thread | None = None
         self.context, self.listener, self.peers = (
             context,
             listener,
@@ -108,10 +132,42 @@ class Intake:
                 break
             try:
                 raw.settimeout(2)
-                with self.context.wrap_socket(raw, server_side=True) as connection:
-                    serve_one(connection, self.peers, wake=self.wake)
+                connection = self.context.wrap_socket(raw, server_side=True)
+                self._dispatch(connection)
             except (OSError, ValueError, ssl.SSLError):
                 raw.close()
+
+    def _dispatch(self, connection: ssl.SSLSocket) -> None:
+        handed_off = False
+        try:
+            options, packet = _request(connection, self.peers)
+            if self.isolated_prefix is None or not packet.startswith(
+                self.isolated_prefix
+            ):
+                _deliver(connection, options, packet, self.wake)
+                return
+            if self.verifier is not None and self.verifier.is_alive():
+                raise ValueError("review already in progress")
+            self.verifier = threading.Thread(
+                target=self._verify,
+                args=(connection, options, packet),
+                name="source-review",
+                daemon=False,
+            )
+            self.verifier.start()
+            handed_off = True
+        finally:
+            if not handed_off:
+                connection.close()
+
+    def _verify(
+        self, connection: ssl.SSLSocket, options: tuple[Handler, ...], packet: bytes
+    ) -> None:
+        with connection:
+            try:
+                _deliver(connection, options, packet, self.wake)
+            except (OSError, ValueError):
+                return
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -120,6 +176,10 @@ class Intake:
             self.thread.join(timeout=4)
             if self.thread.is_alive():
                 raise RuntimeError("intake did not stop")
+        if self.verifier is not None:
+            self.verifier.join(timeout=4)
+            if self.verifier.is_alive():
+                raise RuntimeError("review verification still in progress")
 
 
 def transmit(
