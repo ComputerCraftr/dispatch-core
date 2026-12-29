@@ -30,3 +30,22 @@ held. Older `.retired` scratch hashes alone do not prove descendants retired;
 keep those claims and evidence until an independent, authenticated exact-claim
 whole-tree verifier is available. Do not create a marker or change the database
 by hand.
+
+## Upgrade with a legacy hold
+
+Stop the user poller after current jobs drain. Use the staged paired wheels'
+normal installer while the authenticated receiver is available. For a stopped
+Linux poller the installer takes the exclusive poller lock, checks the pending
+offer and local owner generation, confirms owner death and the private scratch
+retirement digest, and requests fresh authenticated broker expiry. A live owner,
+unknown boot identity, missing offer, foreign input or unverifiable response
+blocks the switch. A claim with a tree record goes through normal reconciliation.
+
+An expired legacy claim without a tree record keeps its local running row,
+nonce, resource charges, pending offer and scratch evidence. The installer
+records the authenticated response and sets the route phase to `quarantined`.
+It checks the entire running set again at the switch. This permits other slots
+to work. It cannot authorize replay, release, a successful result or uninstall.
+Reinstalling rechecks the existing hold. Only independent matching evidence of
+whole-tree retirement permits the normal reconciliation transaction to release
+the reservation.

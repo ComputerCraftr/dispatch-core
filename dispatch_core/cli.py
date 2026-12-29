@@ -512,15 +512,7 @@ def enqueue_routed(
         bound = policy["timeout"] if key == "timeout" else getattr(resources, key)
         if type(data[key]) is not int or data[key] != bound:
             raise ValueError("routed resource differs from local policy")
-    payload = json.dumps(
-        {
-            "schema": "dispatch-routed-v1",
-            "binding": binding,
-            "parameters": base64.b64encode(parameters).decode("ascii"),
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode()
+    payload = routing.worker_input(binding, parameters)
     worker.enqueue(
         task,
         binding,

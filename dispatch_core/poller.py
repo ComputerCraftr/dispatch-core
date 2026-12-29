@@ -162,7 +162,7 @@ def _child(config: Path, task: str, lease_fd: int) -> None:
 
 
 @contextmanager
-def _exclusive(settings: Settings) -> Generator[None]:
+def exclusive(settings: Settings) -> Generator[None]:
     lock_path = settings.spool / "poller.lock"
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
@@ -183,7 +183,7 @@ def _exclusive(settings: Settings) -> Generator[None]:
 def serve(config: Path) -> None:
     """One foreground discovery PID; child claims remain durably fenced."""
     settings = read_settings(config)
-    with _exclusive(settings):
+    with exclusive(settings):
         _loop(config, settings)
 
 
@@ -585,7 +585,7 @@ def reconcile_only(config: Path) -> dict[str, int]:
     """Inspect pending offers without launching work under the normal poller lock."""
     settings = read_settings(config)
     counts = {"closed": 0, "held": 0}
-    with _exclusive(settings):
+    with exclusive(settings):
         journal = settings.spool / "poller.sqlite"
         worker = cli.configured_worker(settings.worker_config)
         for offer in pending(journal):

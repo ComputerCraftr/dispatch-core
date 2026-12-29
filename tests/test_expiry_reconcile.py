@@ -107,6 +107,169 @@ class ExpiryTests(unittest.TestCase):
         )
         return struct.pack("!I", len(packet)) + packet + reply
 
+    def test_stopped_installer_quarantines_dead_legacy_owner_without_tree_proof(
+        self,
+    ) -> None:
+        from dispatch_core import cli, database, quarantine, setup
+        from dispatch_core.worker import Resources
+
+        dead = self.create_offer(self.lanes[0], "1" * 64)
+        live = self.create_offer(self.lanes[2], "2" * 64)
+        self.expire_only_old(live)
+        root = self.root / "worker"
+        root.mkdir(mode=0o700)
+        budget = Budget(max_jobs=2, cpu=2, memory=2, disk=2)
+        release = threading.Event()
+
+        def hold(payload: bytes, _claim: object) -> bytes:
+            if not release.wait(30):
+                raise TimeoutError("live callback did not release")
+            return payload
+
+        worker = Worker(
+            root,
+            {self.binding: hold},
+            budget=budget,
+            lease_check=lambda: None,
+            lease_commit_check=lambda: None,
+        )
+        payload = routing.worker_input(dead.binding, dead.parameters)
+        worker.enqueue(
+            dead.task,
+            dead.binding,
+            payload,
+            resources=Resources(cpu=1, memory=1, disk=1),
+        )
+        owner_code = """import sys
+from pathlib import Path
+from dispatch_core.worker import Worker,Budget
+from dispatch_core import scratch
+r=Path(sys.argv[1]); b=sys.argv[2]
+w=Worker(r,{b:lambda p,c:p},budget=Budget(max_jobs=2,cpu=2,memory=2,disk=2),lease_check=lambda:None,lease_commit_check=lambda:None)
+c,_,_=w._claim(); d,p=scratch.create(r,c,Path.cwd()); scratch.retire(r,c,d,p)
+print(c.task,flush=True)
+"""
+        owner = subprocess.run(
+            [sys.executable, "-B", "-c", owner_code, str(root), self.binding],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=20,
+        )
+        self.assertIn(dead.task, owner.stdout)
+        claim = worker.held_claim(dead.task)
+        self.assertIsNotNone(claim)
+        assert claim is not None
+        records = root / "scratch-records"
+        retired = records / (claim.nonce + ".retired")
+        self.assertTrue(retired.is_file())
+        self.assertFalse((records / (claim.nonce + ".tree")).exists())
+        saved = retired.read_bytes()
+        journal = root / "dispatch.sqlite"
+        poller_journal = self.root / "poller.sqlite"
+        poller.remember(poller_journal, dead)
+        offers = poller.pending(poller_journal)
+        self.assertEqual(offers, [dead])
+        config = self.root / "poller.json"
+        config.write_text(
+            json.dumps({"local_pin": self.peer, "server_name": "fixture"})
+        )
+        config.chmod(0o600)
+        connection = ("127.0.0.1", 1, None, "a" * 64, self.key)
+        ack = self.query(dead)
+        with database.transaction(journal) as db:
+            before = db.execute(
+                "SELECT phase,generation,evidence,output FROM work JOIN worker_jobs USING(id) WHERE id=?",
+                (dead.task,),
+            ).fetchone()
+        with patch("dispatch_core.routing.sender.connection", return_value=connection):
+            with (
+                patch(
+                    "dispatch_core.routing.lease_status", side_effect=OSError("offline")
+                ),
+                self.assertRaises(OSError),
+            ):
+                quarantine.prepare(config, worker, offers)
+            forged = ack[:-1] + bytes([ack[-1] ^ 1])
+            with (
+                patch(
+                    "dispatch_core.routing.lease_status",
+                    return_value=("expired", forged),
+                ),
+                self.assertRaises(ValueError),
+            ):
+                quarantine.prepare(config, worker, offers)
+            with database.transaction(journal) as db:
+                self.assertEqual(
+                    db.execute(
+                        "SELECT route_phase,receipt_key FROM worker_jobs WHERE id=?",
+                        (dead.task,),
+                    ).fetchone(),
+                    (None, None),
+                )
+        with (
+            patch("dispatch_core.routing.sender.connection", return_value=connection),
+            patch("dispatch_core.routing.lease_status", return_value=("expired", ack)),
+        ):
+            snapshot = quarantine.prepare(config, worker, offers)
+            self.assertIsInstance(snapshot, tuple)
+            with self.assertRaises(ValueError), setup.held_journals((journal,)):
+                self.fail("default installer accepted a running claim")
+            with setup.held_journals((journal,), holds=snapshot):
+                pass
+            with database.transaction(journal) as db:
+                after = db.execute(
+                    "SELECT phase,generation,evidence,output FROM work JOIN worker_jobs USING(id) WHERE id=?",
+                    (dead.task,),
+                ).fetchone()
+                phase = db.execute(
+                    "SELECT route_phase FROM worker_jobs WHERE id=?", (dead.task,)
+                ).fetchone()
+            self.assertEqual(after, before)
+            self.assertEqual(phase, ("quarantined",))
+            self.assertEqual(worker.result(dead.task), ("running", None))
+            self.assertEqual(retired.read_bytes(), saved)
+            self.assertFalse((records / (claim.nonce + ".tree")).exists())
+            with patch("dispatch_core.cli.configured_worker", return_value=worker):
+                self.assertEqual(cli.routed_capacity(config), (1, (1, 1, 1)))
+            self.assertEqual(
+                quarantine.prepare(
+                    config,
+                    Worker(
+                        root,
+                        {self.binding: hold},
+                        budget=budget,
+                        lease_check=lambda: None,
+                        lease_commit_check=lambda: None,
+                    ),
+                    poller.pending(poller_journal),
+                ),
+                snapshot,
+            )
+
+            live_payload = routing.worker_input(live.binding, live.parameters)
+            worker.enqueue(
+                live.task,
+                live.binding,
+                live_payload,
+                resources=Resources(cpu=1, memory=1, disk=1),
+            )
+            poller.remember(poller_journal, live)
+            running = worker.start_once()
+            assert running is not None
+            live_claim, thread = running
+            self.addCleanup(thread.join, 5)
+            self.addCleanup(release.set)
+            self.assertEqual(live_claim.task, live.task)
+            with self.assertRaises(ValueError):
+                quarantine.prepare(config, worker, poller.pending(poller_journal))
+            self.assertEqual(worker.result(dead.task), ("running", None))
+            self.assertEqual(retired.read_bytes(), saved)
+            release.set()
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+
     def test_exact_expiry_is_authenticated_and_rejects_stale_results(self) -> None:
         expired = self.create_offer(self.lanes[0], "1" * 64)
         live = self.create_offer(self.lanes[2], "2" * 64)

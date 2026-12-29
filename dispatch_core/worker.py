@@ -457,15 +457,7 @@ class Worker:
             raise ValueError("expiry claim does not match offer")
         routing.verify_expiry(config, offer, acknowledgement)
         evidence = "broker-expiry-v1:" + acknowledgement.hex()
-        expected_payload = json.dumps(
-            {
-                "schema": "dispatch-routed-v1",
-                "binding": offer.binding,
-                "parameters": base64.b64encode(offer.parameters).decode("ascii"),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
+        expected_payload = routing.worker_input(offer.binding, offer.parameters)
         with self._db() as db:
             row = db.execute(
                 "SELECT phase,generation,evidence,epoch,nonce,pid,owner_start,owner_boot,callback,input "
@@ -513,15 +505,7 @@ class Worker:
             raise ValueError("invalid expiry offer")
         routing.verify_expiry(config, offer, acknowledgement)
         evidence = "broker-expiry-v1:" + acknowledgement.hex()
-        payload = json.dumps(
-            {
-                "schema": "dispatch-routed-v1",
-                "binding": offer.binding,
-                "parameters": base64.b64encode(offer.parameters).decode("ascii"),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
+        payload = routing.worker_input(offer.binding, offer.parameters)
         with self._db() as db:
             row = db.execute(
                 "SELECT phase,evidence,generation,callback,input FROM work JOIN worker_jobs USING(id) WHERE id=?",

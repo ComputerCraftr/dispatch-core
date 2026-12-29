@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -105,6 +106,18 @@ def encode_offer(offer: Offer) -> bytes:
             parameters=offer.parameters.hex(),
         )
     )
+
+
+def worker_input(binding: str, parameters: bytes) -> bytes:
+    return json.dumps(
+        {
+            "schema": "dispatch-routed-v1",
+            "binding": binding,
+            "parameters": base64.b64encode(parameters).decode("ascii"),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
 
 
 def parse_offer(raw: bytes) -> Offer:

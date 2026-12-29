@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from . import quarantine
 from .fields import pairs, strings
 from .wheels import verify_wheel as verify_wheel
 from .wheels import wheel_requirements
@@ -189,38 +190,10 @@ def _intake_journals(path: Path) -> set[Path]:
     return result
 
 
-def _check_work(db: object) -> None:
-    connection = cast(sqlite3.Connection, db)
-    phases = {row[0] for row in connection.execute("SELECT DISTINCT phase FROM work")}
-    if "expired" in phases:
-        # The worker owns authentication and retirement. The installer only
-        # accepts its completed transition, never a bare expired lease.
-        invalid = connection.execute(
-            """SELECT 1 FROM work w LEFT JOIN worker_jobs j ON w.id=j.id
-            WHERE w.phase='expired' AND (j.id IS NULL OR w.generation IS NOT j.nonce
-            OR j.output IS NOT NULL OR w.evidence IS NULL OR w.evidence NOT GLOB 'broker-expiry-v1:*'
-            OR substr(w.evidence,18) GLOB '*[^a-f0-9]*'
-            OR length(substr(w.evidence,18)) NOT BETWEEN 76 AND 32768
-            OR length(substr(w.evidence,18)) % 2 != 0) LIMIT 1"""
-        ).fetchone()
-        if invalid:
-            raise ValueError("missing broker expiry acknowledgement")
-    if phases - {"queued", "waiting", "qualified", "failed", "expired"}:
-        raise ValueError("journal has active or uncertain work")
-    table = connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='notifications'"
-    ).fetchone()
-    if table:
-        states = {
-            row[0]
-            for row in connection.execute("SELECT DISTINCT state FROM notifications")
-        }
-        if states - {"pending", "consumed"}:
-            raise ValueError("journal has an uncertain notification")
-
-
 @contextmanager
-def held_journals(paths: tuple[Path, ...]) -> Generator[tuple[sqlite3.Connection, ...]]:
+def held_journals(
+    paths: tuple[Path, ...], *, holds: quarantine.Snapshot = ()
+) -> Generator[tuple[sqlite3.Connection, ...]]:
     """Hold all known journals in canonical order through a stopped-service switch."""
     if paths != tuple(sorted(set(paths))):
         raise ValueError("journal paths must be unique and canonical")
@@ -247,7 +220,7 @@ def held_journals(paths: tuple[Path, ...]) -> Generator[tuple[sqlite3.Connection
             db.execute("BEGIN IMMEDIATE")
             stack.callback(db.rollback)
             connections.append(db)
-            _check_work(db)
+            quarantine.check_work(db, holds)
         yield tuple(connections)
 
 
@@ -682,10 +655,13 @@ def _switch(
     changed = False
     marker_path = paths.state / "installation.json"
     old_marker = marker_path.read_bytes() if marker_path.exists() else None
-    with held_journals(journals) as connections:
+    with (
+        quarantine.stopped_upgrade(paths.config, platform, journals) as holds,
+        held_journals(journals, holds=holds) as connections,
+    ):
         _service_down(paths, platform)
         for connection in connections:
-            _check_work(connection)
+            quarantine.check_work(connection, holds)
         try:
             _link(current, target)
             changed = True
@@ -848,7 +824,7 @@ def _uninstall(home: Path, platform: str, *, xdg: dict[str, str] | None = None) 
     with held_journals(journals) as connections:
         _service_down(paths, platform)
         for connection in connections:
-            _check_work(connection)
+            quarantine.check_work(connection, ())
         try:
             for path in files:
                 path.unlink()

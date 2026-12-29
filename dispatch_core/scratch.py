@@ -316,6 +316,31 @@ def sweep_verified(
     return retired, held
 
 
+def retired_digest(root: Path, claim: Claim) -> str:
+    if not re.fullmatch(r"[a-f0-9]{48}", claim.nonce):
+        raise ValueError("invalid scratch identity")
+    records = _records(root)
+    receipt = records / (claim.nonce + ".retired")
+    info = receipt.lstat()
+    raw = (
+        receipt.read_bytes()
+        if stat.S_ISREG(info.st_mode) and info.st_size == 65
+        else b""
+    )
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+        or info.st_nlink != 1
+        or info.st_size != 65
+        or not re.fullmatch(rb"[a-f0-9]{64}\n", raw)
+        or os.path.lexists(receipt.with_suffix(".json"))
+        or os.path.lexists(receipt.with_suffix(".intent"))
+    ):
+        raise ValueError("scratch retirement not established")
+    return raw.decode("ascii").strip()
+
+
 def record_tree_retired(root: Path, claim: Claim, count: int) -> None:
     """Persist Linux supervisor's completed-callback evidence after scratch retirement.
 
@@ -325,27 +350,14 @@ def record_tree_retired(root: Path, claim: Claim, count: int) -> None:
     """
     if type(count) is not int or not 1 <= count <= 2:
         raise ValueError("invalid supervised group count")
+    digest = retired_digest(root, claim)
     records = _records(root)
-    receipt = records / (claim.nonce + ".retired")
-    info = receipt.lstat()
-    if (
-        not re.fullmatch(r"[a-f0-9]{48}", claim.nonce)
-        or not stat.S_ISREG(info.st_mode)
-        or info.st_uid != os.getuid()
-        or info.st_mode & 0o077
-        or info.st_nlink != 1
-        or info.st_size != 65
-        or not re.fullmatch(rb"[a-f0-9]{64}\n", receipt.read_bytes())
-        or os.path.lexists(receipt.with_suffix(".json"))
-        or os.path.lexists(receipt.with_suffix(".intent"))
-    ):
-        raise ValueError("scratch retirement not established")
     payload = (
         json.dumps(
             {
                 "schema": "dispatch-tree-retired-v1",
                 "claim": asdict(claim),
-                "scratch_sha256": receipt.read_text().strip(),
+                "scratch_sha256": digest,
                 "groups": count,
             },
             sort_keys=True,
