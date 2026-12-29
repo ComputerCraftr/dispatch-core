@@ -1,0 +1,229 @@
+# SPDX-License-Identifier: BSD-3-Clause
+"""Check durable two-lane admission, replay and terminal identities."""
+
+import hmac
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from dispatch_core import approval, database, notifications, routing, setup
+
+
+class Routes(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.config = self.root / "headless.json"
+        self.journal = self.root / "dispatch.sqlite"
+        self.lanes = ["docs-v1", "unit-v1"]
+        self.key = os.urandom(32)
+        self.peer = "f" * 64
+        self.claims: dict[str, bytes] = {}
+        self.handler = routing.handler(self.journal, self.lanes, self.key, self.peer)
+        (self.root / "approved").mkdir()
+        setup.publish_file(
+            self.config, routing.encode(dict(root=str(self.root))), 0o600
+        )
+        setup.publish_file(
+            self.root / "receive.json",
+            routing.encode(
+                dict(
+                    rules=[
+                        dict(kind="routes", journal=str(self.journal), lanes=self.lanes)
+                    ]
+                )
+            ),
+            0o600,
+        )
+
+    def submit(self, lane: str) -> approval.Approval:
+        params = dict(
+            source="a" * 40,
+            tree="b" * 40,
+            pin="c" * 40,
+            bundle="d" * 64,
+            cpu=1,
+            memory=1024,
+            disk=4096,
+            timeout=30,
+        )
+        binding, ticket = "e" * 64, os.urandom(32).hex()
+        task = routing.identity(lane, ticket, binding, routing.encode(params))
+        exe = Path("/usr/bin/true").resolve()
+        if not exe.exists():
+            exe = Path("/bin/true").resolve()
+        check = dict(
+            argv=[str(exe)],
+            executable_sha256=routing.digest(exe.read_bytes()),
+            stdout_sha256=routing.digest(b""),
+        )
+        policy = dict(
+            schema="dispatch-approval-v1",
+            lane=lane,
+            approved=True,
+            task=task,
+            ticket=ticket,
+            binding=binding,
+            parameters=params,
+            checks=[check],
+            project=str(self.root),
+            admit_by=int(time.time()) + 60,
+        )
+        path = self.root / "approved" / (task + ".json")
+        setup.publish_file(path, routing.encode(policy), 0o600)
+        return approval.approved(self.config, path, submit=True)
+
+    def request(self, lane: str) -> bytes:
+        packet = routing.POLL + routing.encode(
+            dict(
+                nonce=os.urandom(32).hex(),
+                lanes=[lane],
+                bindings=["e" * 64],
+                capacity=[1, 1024, 4096],
+                worker=self.peer,
+                slots=1,
+            )
+        )
+        result = self.handler(packet)
+        self.assertEqual(
+            result[:32], hmac.digest(self.key, packet + result[32:], "sha256")
+        )
+        if result[32:]:
+            self.claims[routing.parse_offer(result[32:]).task] = result[32:]
+        return result[32:]
+
+    def end(self, item: approval.Approval, passed: bool, payload: bytes) -> None:
+        packet = routing.RESULT + routing.encode(
+            dict(
+                offer=json.loads(self.claims[item.task]),
+                passed=passed,
+                output=payload.hex(),
+            )
+        )
+        self.assertEqual(
+            self.handler(packet),
+            hmac.digest(self.key, routing.RESULT + packet, "sha256"),
+        )
+
+    def test_two_submissions_red_and_green_and_conflicting_replay(self) -> None:
+        self.assertFalse(self.request(self.lanes[0]))
+        first, second = map(self.submit, self.lanes)
+        for item, lane in zip((first, second), self.lanes, strict=True):
+            raw = self.request(lane)
+            self.assertEqual(raw, self.request(lane))
+            self.assertEqual(routing.parse_offer(raw).task, item.task)
+        with self.assertRaises(ValueError):
+            self.end(first, True, b"")
+        self.end(first, True, b"passed")
+        self.end(first, True, b"passed")
+        with self.assertRaises(ValueError):
+            self.end(first, False, b"passed")
+        self.end(second, False, b"failed")
+        for lane in self.lanes:
+            self.assertFalse(self.request(lane))
+        with database.transaction(self.journal) as db:
+            pending = notifications.all_items(db)
+            self.assertEqual(len(pending), 2)
+            for entry in pending:
+                notifications.attempt(db, entry)
+        for entry in pending:
+            active = approval.approved(
+                self.config, self.root / (entry.event + ".json"), submit=False
+            )
+            self.assertEqual(active.passed, active.task == first.task)
+            approval.advance(self.config, active)
+        with database.transaction(self.journal) as db:
+            self.assertEqual(
+                dict(db.execute("SELECT task,outcome FROM routes")),
+                {first.task: "qualified", second.task: "failed"},
+            )
+
+    def test_closed_parameter_schema_and_policy(self) -> None:
+        with self.assertRaises(ValueError):
+            self.request("not-registered-v1")
+        first = self.submit(self.lanes[0])
+        path = self.root / "approved" / (first.task + ".json")
+        record = json.loads(path.read_bytes())
+        record["parameters"]["argv"] = ["/bin/sh"]
+        setup.publish_file(path, routing.encode(record), 0o600)
+        with self.assertRaises(ValueError):
+            approval.approved(self.config, path, submit=True)
+
+    def test_two_claims_over_mutual_tls(self) -> None:
+        import socket
+        import ssl
+        from unittest.mock import patch
+
+        from test_roundtrip import identity
+
+        from dispatch_core import transport
+
+        server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        sc, sp = identity(self.root, "server", server)
+        cc, cp = identity(self.root, "client", client)
+        server.verify_mode = ssl.CERT_REQUIRED
+        server.load_verify_locations(cafile=cc)
+        client.load_verify_locations(cafile=sc)
+        client.minimum_version = ssl.TLSVersion.TLSv1_3
+        spool = self.root / "outbox"
+        spool.mkdir(mode=0o700)
+        cfg = self.root / "sender.json"
+        setup.publish_file(
+            cfg,
+            routing.encode(
+                dict(
+                    server_name="server",
+                    local_pin=cp,
+                    worker_config="worker",
+                    spool=str(spool),
+                )
+            ),
+            0o600,
+        )
+        first, second = map(self.submit, self.lanes)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            service = transport.Intake(
+                server,
+                listener,
+                {cp: (routing.handler(self.journal, self.lanes, self.key, cp),)},
+            )
+            service.start()
+            try:
+                peer, port = listener.getsockname()
+                with (
+                    patch(
+                        "dispatch_core.sender.connection",
+                        return_value=(peer, port, client, sp, self.key),
+                    ),
+                    patch("dispatch_core.cli.target_binding", return_value="e" * 64),
+                ):
+                    names = tuple(self.lanes)
+                    self.assertIsNone(
+                        routing.discover(
+                            cfg, names, free_slots=1, capacity=(1, 128, 4096)
+                        )
+                    )
+                    left = routing.discover(
+                        cfg, names, free_slots=2, capacity=(1, 1024, 4096)
+                    )
+                    right = routing.discover(
+                        cfg, names[1:], free_slots=1, capacity=(1, 1024, 4096)
+                    )
+                    assert left and right
+                    self.assertEqual((left.task, right.task), (first.task, second.task))
+                    routing.finish(cfg, right, False, b"child exited with code 1")
+                    routing.finish(cfg, left, True, b"dynamic verified output")
+                    self.assertIsNone(
+                        routing.discover(
+                            cfg, names, free_slots=1, capacity=(1, 1024, 4096)
+                        )
+                    )
+            finally:
+                service.stop()

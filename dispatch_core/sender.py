@@ -48,14 +48,7 @@ def qualified(root: Path, task: str) -> bytes:
     return payload
 
 
-def send_packet(
-    config_path: Path, packet: bytes, ack_prefix: bytes, spool: Path, name: str
-) -> bool:
-    """Send one exact packet using owner-configured authenticated transport."""
-    if type(name) is not str or not name or len(name) > 256 or "\0" in name:
-        raise ValueError("invalid server name")
-    if type(ack_prefix) is not bytes or not ack_prefix or len(ack_prefix) > 256:
-        raise ValueError("invalid acknowledgement domain")
+def connection(config_path: Path) -> tuple[str, int, ssl.SSLContext, str, bytes]:
     info = config_path.lstat()
     if (
         not stat.S_ISREG(info.st_mode)
@@ -90,6 +83,18 @@ def send_packet(
     context.verify_mode = ssl.CERT_REQUIRED
     context.load_cert_chain(certificate, private)
     context.load_verify_locations(cafile=ca)
+    return peer, port, context, str(cfg["peer_pin"]), key
+
+
+def send_packet(
+    config_path: Path, packet: bytes, ack_prefix: bytes, spool: Path, name: str
+) -> bool:
+    """Send one exact packet using owner-configured authenticated transport."""
+    if type(name) is not str or not name or len(name) > 256 or "\0" in name:
+        raise ValueError("invalid server name")
+    if type(ack_prefix) is not bytes or not ack_prefix or len(ack_prefix) > 256:
+        raise ValueError("invalid acknowledgement domain")
+    peer, port, context, pin, key = connection(config_path)
     identity = hashlib.sha256(packet).hexdigest()
 
     def expected(data: bytes) -> bytes:
@@ -107,9 +112,7 @@ def send_packet(
         spool,
         identity,
         expected,
-        lambda data: transport.transmit(
-            (peer, port), context, name, cfg["peer_pin"], data
-        ),
+        lambda data: transport.transmit((peer, port), context, name, pin, data),
     )
 
 

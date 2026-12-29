@@ -18,6 +18,10 @@ from collections.abc import Callable
 MAX_PACKET = 1_048_576
 
 
+class Reply(bytes):
+    """Length-framed discovery response with a request-bound authenticator."""
+
+
 Handler = Callable[[bytes], bytes]
 
 
@@ -51,7 +55,9 @@ def serve_one(
     for option in options:
         try:
             ack = option(packet)
-            if type(ack) is not bytes or len(ack) != 32:
+            if isinstance(ack, Reply) and 32 <= len(ack) <= 8192:
+                ack = struct.pack("!I", len(ack)) + ack
+            elif type(ack) is not bytes or len(ack) != 32:
                 raise ValueError("invalid acknowledgement")
         except (ValueError, TypeError, KeyError):
             continue
@@ -123,6 +129,7 @@ def transmit(
     packet: bytes,
     *,
     timeout: float = 5,
+    framed: bool = False,
 ) -> bytes:
     """Send an existing spool packet to a pinned server; caller verifies ACK."""
     if context.verify_mode != ssl.CERT_REQUIRED or not 0 < len(packet) <= MAX_PACKET:
@@ -137,4 +144,9 @@ def transmit(
         if not cert or hashlib.sha256(cert).hexdigest() != server_pin:
             raise ValueError("server certificate pin mismatch")
         connection.sendall(struct.pack("!I", len(packet)) + packet)
+        if framed:
+            size = struct.unpack("!I", _read(connection, 4))[0]
+            if not 32 <= size <= 8192:
+                raise ValueError("invalid reply")
+            return _read(connection, size)
         return _read(connection, 32)

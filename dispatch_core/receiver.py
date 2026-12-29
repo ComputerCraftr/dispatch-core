@@ -39,6 +39,10 @@ def _confirmed(rule: dict[str, Any]) -> None:
 
 
 def handler(rule: dict[str, Any], key: bytes) -> Handler:
+    if rule["kind"] == "routes":
+        from .routing import handler as routes
+
+        return routes(Path(rule["journal"]), rule["lanes"], key, rule["peer_pin"])
     if rule["kind"] == "pull":
         return assignment(
             Path(rule["journal"]),
@@ -125,7 +129,7 @@ def serve(config_path: Path) -> None:
     )
     handlers = tuple(
         handler(
-            rule,
+            dict(rule, peer_pin=cfg["peer_pin"]) if rule["kind"] == "routes" else rule,
             derive(
                 Path(cfg["openssl"]),
                 private,

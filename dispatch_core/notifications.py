@@ -62,7 +62,7 @@ def all_items(db: sqlite3.Connection) -> tuple[Notification, ...]:
     )
 
 
-def _current(db: sqlite3.Connection, item: Notification) -> Notification:
+def current(db: sqlite3.Connection, item: Notification) -> Notification:
     create(db)
     row = db.execute(
         "SELECT task,generation,evidence,event,state,attempts,retry_at_ns FROM notifications WHERE event=?",
@@ -70,53 +70,54 @@ def _current(db: sqlite3.Connection, item: Notification) -> Notification:
     ).fetchone()
     if row is None:
         raise ValueError("unknown notification")
-    current = Notification(*row)
-    if db.execute(
-        "SELECT phase,generation,evidence FROM work WHERE id=?", (current.task,)
-    ).fetchone() != ("qualified", current.generation, current.evidence):
+    stored = Notification(*row)
+    if not db.execute(
+        "SELECT 1 FROM work WHERE id=? AND phase IN ('qualified','failed') AND generation=? AND evidence=?",
+        (stored.task, stored.generation, stored.evidence),
+    ).fetchone():
         raise ValueError("notification source is no longer qualified")
-    if (current.task, current.generation, current.evidence) != (
+    if (stored.task, stored.generation, stored.evidence) != (
         item.task,
         item.generation,
         item.evidence,
     ):
         raise ValueError("stale notification identity")
-    return current
+    return stored
 
 
 def attempt(db: sqlite3.Connection, item: Notification) -> Notification:
-    current = _current(db, item)
+    stored = current(db, item)
     if (
         item.state != "pending"
-        or item.attempts != current.attempts
-        or current.state != "pending"
-        or time.time_ns() < current.retry_at_ns
+        or item.attempts != stored.attempts
+        or stored.state != "pending"
+        or time.time_ns() < stored.retry_at_ns
     ):
         raise ValueError("notification cannot be sent")
     db.execute(
         "UPDATE notifications SET state='attempted',attempts=attempts+1 WHERE event=?",
         (item.event,),
     )
-    return _current(db, item)
+    return current(db, item)
 
 
 def acknowledge(db: sqlite3.Connection, item: Notification) -> None:
-    current = _current(db, item)
-    if item.state != "attempted" or item.attempts != current.attempts:
+    stored = current(db, item)
+    if item.state != "attempted" or item.attempts != stored.attempts:
         raise ValueError("stale notification attempt")
-    if current.state == "consumed":
+    if stored.state == "consumed":
         return
-    if current.state != "attempted":
+    if stored.state != "attempted":
         raise ValueError("notification was not attempted")
     db.execute("UPDATE notifications SET state='consumed' WHERE event=?", (item.event,))
 
 
 def refused(db: sqlite3.Connection, item: Notification, delay_seconds: int) -> None:
-    current = _current(db, item)
+    stored = current(db, item)
     if (
         item.state != "attempted"
-        or item.attempts != current.attempts
-        or current.state != "attempted"
+        or item.attempts != stored.attempts
+        or stored.state != "attempted"
         or type(delay_seconds) is not int
         or not 1 <= delay_seconds <= 300
     ):
@@ -133,11 +134,11 @@ def reconcile(
     outcome: Literal["consumed", "not_consumed"],
 ) -> None:
     """Apply caller-authenticated consumer evidence; never infer an outcome."""
-    current = _current(db, item)
+    stored = current(db, item)
     if (
         item.state != "attempted"
-        or item.attempts != current.attempts
-        or current.state != "attempted"
+        or item.attempts != stored.attempts
+        or stored.state != "attempted"
         or outcome not in ("consumed", "not_consumed")
     ):
         raise ValueError("invalid reconciliation")

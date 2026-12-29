@@ -197,7 +197,7 @@ def consumer_argv(profile: AgentProfile, event: str, last: Path) -> list[str]:
     ]
 
 
-def _read_last(path: Path) -> bytes:
+def read_last(path: Path) -> bytes:
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         fd = os.open(path, flags)
@@ -251,7 +251,7 @@ def _codex_result(
     if (
         code != 0
         or errors
-        or _read_last(last)
+        or read_last(last)
         not in (
             f"DISPATCH_ACCEPTED {event}".encode(),
             f"DISPATCH_ACCEPTED {event}\n".encode(),
