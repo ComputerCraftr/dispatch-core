@@ -56,26 +56,22 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 from uuid import uuid4
 
 from . import legacy_bridge, scratch_retirement
 from .capacity import available as _available
-from .commands import groups as groups
+from .commands import groups as _groups
 from .commands import process
 from .docker_lifecycle import ContainerIdentity, observe, stop_owned
 from .executor import target_headroom
 from .platforms import supported
 from .profile import expand
 from .requeue import alive as requeue_alive
-from .requeue import (
-    boot_identity,
-    create_record,
-)
-from .requeue import valid as valid_requeue
+from .requeue import boot_identity
 from .resources import resources, resources_conflict
 from .runtime import RuntimePaths, create_run_scratch, resource_directory
-from .scheduler_lock import SchedulerError as SchedulerError
+from .scheduler_lock import SchedulerError as _SchedulerError
 from .scheduler_lock import require_settled_cache
 from .scheduler_lock import transaction as _transaction
 from .scheduler_request import validate as _validate
@@ -85,6 +81,9 @@ from .scheduler_values import duration as _duration
 from .scheduler_values import has_key as _has_key
 from .scheduler_values import integer as _integer
 from .scheduler_values import object_fields as _object
+
+groups = _groups
+SchedulerError = _SchedulerError
 
 _RECEIPT_SCHEMA = "dispatch-scheduler-receipt-v1"
 _STATE_SCHEMA = "dispatch-scheduler-state-v1"
@@ -479,8 +478,170 @@ def _fits(
     return max_load == 0 or load * 1000 <= max_load
 
 
+class _ReservationUpdate(Protocol):
+    def __call__(
+        self,
+        phase: str,
+        *,
+        group: int | None = None,
+        receipt: dict[str, object] | None = None,
+        remove: bool = False,
+        docker_cid: str | None = None,
+        admitted_scratch: str | None = None,
+    ) -> None: ...
+
+
+def _supervise_request(
+    command: list[str],
+    request: dict[str, object],
+    entry: dict[str, object],
+    paths: RuntimePaths,
+    pending: list[int],
+    bridge_identity: legacy_bridge.Identity | None,
+    bridge_fd: int | None,
+    docker_config: dict[str, object] | None,
+    generation: str,
+    stdout: int | None,
+    update: _ReservationUpdate,
+) -> dict[str, object]:
+    def started(group: int) -> None:
+        update("running", group=group)
+
+    last_probe = 0.0
+    bridge_failed = False
+    last_docker_observation: str | None = None
+
+    active_container: ContainerIdentity | None = None
+
+    def check_docker() -> bool:
+        nonlocal last_docker_observation, active_container
+        active_container = None
+        if docker_config is None:
+            return True
+        last_docker_observation = "invalid-cidfile"
+        path = paths.run_dir / "docker.cid"
+        try:
+            info = path.lstat()
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_size > 65
+            ):
+                return False
+            cid = path.read_text(encoding="ascii").strip()
+            identity = ContainerIdentity(
+                cast(str, docker_config["context"]),
+                cast(str, docker_config["engine_id"]),
+                cid,
+                "dispatch.scheduler",
+                generation,
+            )
+            stored = cast(dict[str, object], entry["docker"])
+            if stored["cid"] is not None and stored["cid"] != cid:
+                last_docker_observation = "cid-changed"
+                return False
+            observed = observe(identity, timeout=1)
+            last_docker_observation = observed
+            if observed in {"active", "terminal"}:
+                if stored["cid"] is None:
+                    update("running", docker_cid=cid)
+                if observed == "active":
+                    active_container = identity
+                return observed == "terminal"
+            return observed == "absent" and stored["cid"] == cid
+        except (OSError, ValueError, UnicodeError):
+            return False
+
+    def check_cancelled() -> None:
+        nonlocal last_probe, bridge_failed
+        if pending:
+            raise groups.GroupInterrupted(pending[0])
+        if bridge_identity is not None and bridge_fd is not None:
+            try:
+                legacy_bridge.verify(bridge_fd, bridge_identity)
+            except SchedulerError:
+                bridge_failed = True
+                raise
+        if docker_config is not None and time.monotonic() - last_probe >= 1:
+            last_probe = time.monotonic()
+            check_docker()
+
+    def tree_retired() -> None:
+        if request["_retire_scratch"]:
+            scratch_retirement.attest(paths.run_dir, entry, _atomic)
+
+    try:
+        exit_code = groups.run_group(
+            command,
+            timeout=_duration(request["timeout_seconds"], maximum=86400),
+            on_spawn=started,
+            on_tree_retired=tree_retired,
+            check=check_cancelled,
+            stdout=stdout,
+        )
+        status = "passed" if exit_code == 0 else "failed"
+    except groups.GroupInterrupted as error:
+        exit_code = 128 + int(error.signum)
+        status = "interrupted"
+    except TimeoutError:
+        exit_code = None
+        status = "timeout"
+    except groups.GroupUnverified as error:
+        result = _receipt(entry, "unverified", None)
+        result["error"] = str(error)[:500]
+        result["group"] = entry["group"]
+        if docker_config is not None:
+            result["docker"] = entry["docker"]
+            result["docker_observation"] = last_docker_observation
+        update("bridge-uncertain" if bridge_failed else "uncertain", receipt=result)
+        return result
+    except BaseException as error:
+        if not isinstance(error, Exception):
+            raise
+        if bridge_failed:
+            result = _receipt(entry, "unverified", None)
+            result["error"] = str(error)[:500]
+            update("bridge-uncertain", receipt=result)
+            return result
+        if docker_config is not None:
+            result = _receipt(entry, "unverified", None)
+            result["error"] = str(error)[:500]
+            update("uncertain", receipt=result)
+            return result
+        result = _receipt(entry, "error", None)
+        result["error"] = str(error)[:500]
+        update("completed", receipt=result)
+        update("completed", remove=True)
+        return result
+    retired = check_docker()
+    if status in {"timeout", "interrupted"} and active_container is not None:
+        stop_owned(active_container)
+        # Re-authenticate even when stop lost its reply or the run exited concurrently.
+        retired = check_docker()
+    if not retired:
+        result = _receipt(entry, "unverified", None)
+        result["client_status"] = status
+        result["docker"] = entry["docker"]
+        result["docker_observation"] = last_docker_observation
+        update("uncertain", receipt=result)
+        return result
+    result = _receipt(entry, status, exit_code)
+    if docker_config is not None:
+        result["docker"] = entry["docker"]
+        result["docker_observation"] = last_docker_observation
+    update("completed", receipt=result)
+    if request["_retire_scratch"]:
+        scratch_retirement.retire(paths.run_dir, entry, result, _atomic)
+    update("completed", remove=True)
+    return result
+
+
 def run_request(value: object, *, stdout: int | None = None) -> dict[str, object]:
     """Queue, supervise, durably record, then release one resource reservation."""
+    from .scheduler_admission import admission_failure as _admission_failure
+    from .scheduler_admission import enroll_request as _enroll_request
+    from .scheduler_admission import wait_for_reservation as _wait_for_reservation
+
     if os.name != "posix" or not supported(sys.platform):
         raise SchedulerError("scheduler requires a supported POSIX platform")
     root, limits, request, command, docker_config, fair_id = _validate(
@@ -540,7 +701,8 @@ def run_request(value: object, *, stdout: int | None = None) -> dict[str, object
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
     for sig in previous:
         signal.signal(sig, interrupted)
-    enrolled = False
+    enrolled = [False]
+    entry_ref = [entry]
     spawn_may_exist = False
 
     def transaction_deadline() -> float:
@@ -613,105 +775,27 @@ def run_request(value: object, *, stdout: int | None = None) -> dict[str, object
                     raise
 
     try:
-        with _transaction(directory, deadline) as lock_identity:
-            state = _read_state(directory, limits, lock_identity, profile)
-            entries = _recover(directory, state)
-            same = next(
-                (
-                    item
-                    for item in entries
-                    if fair_id is not None and item.get("shard") == fair_id
-                ),
-                None,
-            )
-            supplied = request["_resume_token"]
-            if same is not None:
-                if supplied is None:
-                    duplicate = _receipt(entry, "duplicate", None)
-                    duplicate["shard_id"] = fair_id
-                    return duplicate
-                record = _object(same.get("resume"), {"token_hash", "boot", "expires"})
-                old_docker = same.get("docker")
-                if old_docker is not None:
-                    old_docker = _object(
-                        old_docker, {"context", "engine_id", "cid", "label"}
-                    )
-                docker_matches = (
-                    old_docker is None
-                    and docker_config is None
-                    or isinstance(old_docker, dict)
-                    and docker_config is not None
-                    and old_docker.get("cid") is None
-                    and old_docker.get("context") == docker_config["context"]
-                    and old_docker.get("engine_id") == docker_config["engine_id"]
-                )
-                if (
-                    same["phase"] != "requeue"
-                    or not valid_requeue(
-                        record,
-                        cast(str, supplied),
-                        now=time.monotonic(),
-                        boot=boot_identity(),
-                    )
-                    or same["claims"] != entry["claims"]
-                    or same["resources"] != entry["resources"]
-                    or not docker_matches
-                ):
-                    raise SchedulerError("invalid resume token or changed reservation")
-                same["pid"], same["start"], same["phase"] = pid, start, "waiting"
-                same["job_id"], same["generation"] = job_id, generation
-                if old_docker is not None:
-                    old_docker["label"] = generation
-                    same["docker"] = old_docker
-                entry = same
-            else:
-                if supplied is not None:
-                    raise SchedulerError("resume token has no live ticket")
-                if len(entries) >= 256:
-                    raise SchedulerError("scheduler queue is full")
-                entry["ticket"] = _integer(state["next_ticket"])
-                state["next_ticket"] = _integer(state["next_ticket"]) + 1
-                entries.append(entry)
-            state["entries"] = entries
-            _atomic(directory / "state.json", state)
-            enrolled = True
-        while True:
-            if pending:
-                raise SchedulerCancelled(f"waiting interrupted by signal {pending[0]}")
-            if time.monotonic() >= deadline:
-                raise TimeoutError("scheduler admission timed out")
-            with _transaction(directory, deadline) as lock_identity:
-                state = _read_state(directory, limits, lock_identity, profile)
-                entries = _recover(directory, state)
-                own = next(
-                    (
-                        item
-                        for item in entries
-                        if item["job_id"] == job_id and item["generation"] == generation
-                    ),
-                    None,
-                )
-                if own is None or own["phase"] != "waiting":
-                    raise SchedulerError("queued reservation changed")
-                waiting = [item for item in entries if item["phase"] == "waiting"]
-                active = [
-                    item
-                    for item in entries
-                    if item["phase"] not in {"waiting", "requeue"}
-                ]
-                earlier = tuple(
-                    item
-                    for item in waiting
-                    if _integer(item["ticket"]) < _integer(own["ticket"])
-                )
-                if _fits(own, active, limits, directory, earlier):
-                    own["phase"] = "reserved"
-                    state["entries"] = entries
-                    _atomic(directory / "state.json", state)
-                    break
-                state["entries"] = entries
-                _atomic(directory / "state.json", state)
-            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        entry, duplicate = _enroll_request(
+            directory,
+            deadline,
+            limits,
+            profile,
+            fair_id,
+            request,
+            entry,
+            pid,
+            start,
+            job_id,
+            generation,
+            docker_config,
+            enrolled,
+            entry_ref,
+        )
+        if duplicate is not None:
+            return duplicate
+        _wait_for_reservation(
+            directory, deadline, limits, profile, job_id, generation, pending
+        )
         if pending:
             raise SchedulerCancelled(
                 f"reserved request interrupted by signal {pending[0]}"
@@ -737,198 +821,40 @@ def run_request(value: object, *, stdout: int | None = None) -> dict[str, object
         # deliberately unrecoverable: the child group identity may be unknown.
         update("launching")
 
-        def started(group: int) -> None:
-            update("running", group=group)
-
-        last_probe = 0.0
-        bridge_failed = False
-        last_docker_observation: str | None = None
-
-        active_container: ContainerIdentity | None = None
-
-        def check_docker() -> bool:
-            nonlocal last_docker_observation, active_container
-            active_container = None
-            if docker_config is None:
-                return True
-            last_docker_observation = "invalid-cidfile"
-            path = paths.run_dir / "docker.cid"
-            try:
-                info = path.lstat()
-                if (
-                    not stat.S_ISREG(info.st_mode)
-                    or info.st_uid != os.getuid()
-                    or info.st_size > 65
-                ):
-                    return False
-                cid = path.read_text(encoding="ascii").strip()
-                identity = ContainerIdentity(
-                    cast(str, docker_config["context"]),
-                    cast(str, docker_config["engine_id"]),
-                    cid,
-                    "dispatch.scheduler",
-                    generation,
-                )
-                stored = cast(dict[str, object], entry["docker"])
-                if stored["cid"] is not None and stored["cid"] != cid:
-                    last_docker_observation = "cid-changed"
-                    return False
-                observed = observe(identity, timeout=1)
-                last_docker_observation = observed
-                if observed in {"active", "terminal"}:
-                    if stored["cid"] is None:
-                        update("running", docker_cid=cid)
-                    if observed == "active":
-                        active_container = identity
-                    return observed == "terminal"
-                return observed == "absent" and stored["cid"] == cid
-            except (OSError, ValueError, UnicodeError):
-                return False
-
-        def check_cancelled() -> None:
-            nonlocal last_probe, bridge_failed
-            if pending:
-                raise groups.GroupInterrupted(pending[0])
-            if bridge_identity is not None and bridge_fd is not None:
-                try:
-                    legacy_bridge.verify(bridge_fd, bridge_identity)
-                except SchedulerError:
-                    bridge_failed = True
-                    raise
-            if docker_config is not None and time.monotonic() - last_probe >= 1:
-                last_probe = time.monotonic()
-                check_docker()
-
-        def tree_retired() -> None:
-            if request["_retire_scratch"]:
-                scratch_retirement.attest(paths.run_dir, entry, _atomic)
-
-        try:
-            spawn_may_exist = True
-            exit_code = groups.run_group(
-                command,
-                timeout=_duration(request["timeout_seconds"], maximum=86400),
-                on_spawn=started,
-                on_tree_retired=tree_retired,
-                check=check_cancelled,
-                stdout=stdout,
-            )
-            status = "passed" if exit_code == 0 else "failed"
-        except groups.GroupInterrupted as error:
-            exit_code = 128 + int(error.signum)
-            status = "interrupted"
-        except TimeoutError:
-            exit_code = None
-            status = "timeout"
-        except groups.GroupUnverified as error:
-            result = _receipt(entry, "unverified", None)
-            result["error"] = str(error)[:500]
-            result["group"] = entry["group"]
-            if docker_config is not None:
-                result["docker"] = entry["docker"]
-                result["docker_observation"] = last_docker_observation
-            update("bridge-uncertain" if bridge_failed else "uncertain", receipt=result)
-            return result
-        except Exception as error:
-            if bridge_failed:
-                result = _receipt(entry, "unverified", None)
-                result["error"] = str(error)[:500]
-                update("bridge-uncertain", receipt=result)
-                return result
-            if docker_config is not None:
-                result = _receipt(entry, "unverified", None)
-                result["error"] = str(error)[:500]
-                update("uncertain", receipt=result)
-                return result
-            result = _receipt(entry, "error", None)
-            result["error"] = str(error)[:500]
-            update("completed", receipt=result)
-            update("completed", remove=True)
-            return result
-        retired = check_docker()
-        if status in {"timeout", "interrupted"} and active_container is not None:
-            stop_owned(active_container)
-            # Re-authenticate even when stop lost its reply or the run exited concurrently.
-            retired = check_docker()
-        if not retired:
-            result = _receipt(entry, "unverified", None)
-            result["client_status"] = status
-            result["docker"] = entry["docker"]
-            result["docker_observation"] = last_docker_observation
-            update("uncertain", receipt=result)
-            return result
-        result = _receipt(entry, status, exit_code)
-        if docker_config is not None:
-            result["docker"] = entry["docker"]
-            result["docker_observation"] = last_docker_observation
-        update("completed", receipt=result)
-        if request["_retire_scratch"]:
-            scratch_retirement.retire(paths.run_dir, entry, result, _atomic)
-        update("completed", remove=True)
-        return result
+        spawn_may_exist = True
+        return _supervise_request(
+            command,
+            request,
+            entry,
+            paths,
+            pending,
+            bridge_identity,
+            bridge_fd,
+            docker_config,
+            generation,
+            stdout,
+            update,
+        )
     except BaseException as error:
-        if (
-            enrolled
-            and not spawn_may_exist
-            and fair_id is not None
-            and isinstance(error, TimeoutError)
-            and paths is None
-            and not pending
-        ):
-            with _transaction(directory, transaction_deadline()) as lock_identity:
-                state = _read_state(directory, limits, lock_identity, profile)
-                entries = _recover(directory, state)
-                own = next(
-                    (
-                        item
-                        for item in entries
-                        if item["job_id"] == job_id and item["generation"] == generation
-                    ),
-                    None,
-                )
-                if own is None or own["phase"] != "waiting":
-                    raise SchedulerError("timed-out ticket changed") from None
-                token = request["_resume_token"]
-                if token is None:
-                    record, token = create_record(
-                        now=time.monotonic(),
-                        boot=boot_identity(),
-                        duration=cast(float, request["_requeue_seconds"]),
-                    )
-                else:
-                    record = _object(
-                        own.get("resume"), {"token_hash", "boot", "expires"}
-                    )
-                    if not valid_requeue(
-                        record,
-                        cast(str, token),
-                        now=time.monotonic(),
-                        boot=boot_identity(),
-                    ):
-                        raise SchedulerError("resume expired before requeue") from None
-                own["phase"], own["resume"] = "requeue", record
-                result = _receipt(entry, "requeue", None)
-                result["resume_token"], result["expires_monotonic"] = (
-                    token,
-                    record["expires"],
-                )
-                _atomic(directory / f"receipt-{job_id}.json", result)
-                state["entries"] = entries
-                _atomic(directory / "state.json", state)
-                return result
-        if enrolled and not spawn_may_exist:
-            status = (
-                "interrupted"
-                if pending
-                else "timeout"
-                if isinstance(error, TimeoutError)
-                else "error"
-            )
-            result = _receipt(entry, status, 128 + pending[0] if pending else None)
-            result["error"] = str(error)[:500]
-            update("completed", receipt=result, remove=True)
-            if isinstance(error, Exception):
-                return result
+        entry = entry_ref[0]
+        failure = _admission_failure(
+            error,
+            enrolled[0],
+            spawn_may_exist,
+            fair_id,
+            paths,
+            pending,
+            directory,
+            limits,
+            profile,
+            job_id,
+            generation,
+            request,
+            entry,
+            update,
+        )
+        if failure is not None:
+            return failure
         raise
     finally:
         if bridge_fd is not None:
