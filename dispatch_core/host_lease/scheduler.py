@@ -63,7 +63,7 @@ from . import legacy_bridge, scratch_retirement
 from .capacity import available as _available
 from .commands import groups as _groups
 from .commands import process
-from .docker_lifecycle import ContainerIdentity, observe, stop_owned
+from .docker_lifecycle import ContainerIdentity, confirmed_removal, observe, stop_owned
 from .executor import target_headroom
 from .platforms import supported
 from .profile import expand
@@ -334,8 +334,25 @@ def _recover_abandoned(
     return True
 
 
+def read_cid(path: Path) -> str:
+    """Read only an owned single-link CID file through its pinned descriptor."""
+    with os.fdopen(
+        os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+    ) as stream:
+        info = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_nlink != 1
+            or info.st_mode & 0o022
+            or info.st_size > 65
+        ):
+            raise ValueError("unsafe CID file")
+        return stream.read(66).decode("ascii").strip()
+
+
 def _recover_container(
-    entry: dict[str, object], already_probed: bool
+    directory: Path, entry: dict[str, object], already_probed: bool
 ) -> tuple[str, str | None]:
     """Bound recovery to one engine observation and retain uncertain ownership."""
     phase = entry["phase"]
@@ -347,20 +364,39 @@ def _recover_container(
     }:
         return "none", None
     docker = _object(entry["docker"], {"context", "engine_id", "cid", "label"})
-    if not all(
-        isinstance(docker[k], str) for k in ("context", "engine_id", "label", "cid")
-    ):
+    if not all(isinstance(docker[k], str) for k in ("context", "engine_id", "label")):
         return "keep", None
     if already_probed:
         return "defer", None
     try:
+        cid = docker["cid"]
+        if (
+            cid is None
+            and phase == "uncertain"
+            and docker["label"] == entry["generation"]
+        ):
+            root = Path(str(entry["scratch"]))
+            if (
+                root.parent != directory
+                or root.is_symlink()
+                or root.stat().st_uid != os.getuid()
+            ):
+                return "keep", None
+            cid = read_cid(root / "docker.cid")
+        if not isinstance(cid, str):
+            return "keep", None
         identity = ContainerIdentity(
             cast(str, docker["context"]),
             cast(str, docker["engine_id"]),
-            cast(str, docker["cid"]),
+            cid,
             "dispatch.scheduler",
             cast(str, docker["label"]),
         )
+        if docker["cid"] is None:
+            if not confirmed_removal(identity):
+                return "pending", None
+            entry["docker"] = {**docker, "cid": cid}
+            return "ready", "absent"
         observed = observe(identity, timeout=1)
     except (OSError, ValueError):
         return "pending", None
@@ -409,7 +445,7 @@ def recover_entries(
         ):
             result.append(entry)
             continue
-        action, docker_result = _recover_container(entry, docker_probed)
+        action, docker_result = _recover_container(directory, entry, docker_probed)
         if action == "keep":
             result.append(entry)
             continue
@@ -523,14 +559,7 @@ def _supervise_request(
         last_docker_observation = "invalid-cidfile"
         path = paths.run_dir / "docker.cid"
         try:
-            info = path.lstat()
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.getuid()
-                or info.st_size > 65
-            ):
-                return False
-            cid = path.read_text(encoding="ascii").strip()
+            cid = read_cid(path)
             identity = ContainerIdentity(
                 cast(str, docker_config["context"]),
                 cast(str, docker_config["engine_id"]),
@@ -550,6 +579,13 @@ def _supervise_request(
                 if observed == "active":
                     active_container = identity
                 return observed == "terminal"
+            if (
+                observed == "absent"
+                and stored["cid"] is None
+                and confirmed_removal(identity)
+            ):
+                update("running", docker_cid=cid)
+                return True
             return observed == "absent" and stored["cid"] == cid
         except (OSError, ValueError, UnicodeError):
             return False

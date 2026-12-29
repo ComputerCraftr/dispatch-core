@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import time
 from dataclasses import dataclass
 from typing import Literal, cast
 
@@ -143,4 +144,77 @@ def stop_owned(identity: ContainerIdentity) -> bool:
         )
         return output.strip() == identity.container_id
     except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def removed_history(identity: ContainerIdentity, data: str) -> bool:
+    """Bind one complete, ordered removal to this generation and no other CID."""
+    actions: list[str] = []
+    previous = 0
+    for line in data.splitlines():
+        event = json.loads(line)
+        if not isinstance(event, dict):
+            return False
+        event = cast(dict[str, object], event)
+        action = event.get("Action")
+        actor = event.get("Actor")
+        stamp = event.get("timeNano")
+        if (
+            event.get("Type") != "container"
+            or not isinstance(actor, dict)
+            or not isinstance(action, str)
+            or cast(dict[str, object], actor).get("ID") != identity.container_id
+            or type(stamp) is not int
+            or stamp <= previous
+        ):
+            return False
+        attrs = cast(dict[str, object], actor).get("Attributes")
+        if (
+            not isinstance(attrs, dict)
+            or cast(dict[str, object], attrs).get(identity.label_key)
+            != identity.label_value
+        ):
+            return False
+        previous = stamp
+        actions.append(action)
+    return actions in (
+        ["create", "start", "die", "destroy"],
+        ["create", "attach", "start", "die", "destroy"],
+    )
+
+
+def confirmed_removal(identity: ContainerIdentity) -> bool:
+    """Recover a short-lived --rm client only with matching live daemon history."""
+
+    def run(*args: str) -> str:
+        return process.check_output(
+            ["docker", "--context", identity.context, *args],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1,
+        )
+
+    try:
+        if run("info", "--format", "{{.ID}}").strip() != identity.engine_id:
+            return False
+        label = f"label={identity.label_key}={identity.label_value}"
+        data = run(
+            "events",
+            "--since",
+            "24h",
+            "--until",
+            f"{time.time():.6f}",
+            "--filter",
+            label,
+            "--format",
+            "{{json .}}",
+        )
+        return (
+            removed_history(identity, data)
+            and not run(
+                "container", "ls", "--all", "--quiet", "--filter", label
+            ).strip()
+            and observe(identity, timeout=1) == "absent"
+        )
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         return False

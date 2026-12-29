@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from dispatch_core.host_lease.docker_lifecycle import (
     ContainerIdentity,
+    confirmed_removal,
     observe,
     stop_owned,
 )
@@ -101,3 +102,38 @@ class DockerLifecycleTests(unittest.TestCase):
                     "a" * 64,
                 ],
             )
+
+    def test_auto_removal_requires_complete_same_generation_history(self) -> None:
+        records = [
+            json.dumps(
+                {
+                    "Type": "container",
+                    "Action": action,
+                    "Actor": {
+                        "ID": self.identity.container_id,
+                        "Attributes": {"run.id": "job-1"},
+                    },
+                    "timeNano": stamp,
+                }
+            )
+            for stamp, action in enumerate(
+                ("create", "attach", "start", "die", "destroy"), 1
+            )
+        ]
+        data = "\n".join(records)
+        for history, live, engine, expected in (
+            (data, "", "engine-1", True),
+            (data, "", "foreign", False),
+            (data, "other", "engine-1", False),
+            (data.replace("job-1", "wrong", 1), "", "engine-1", False),
+            (data.replace("a" * 64, "b" * 64, 1), "", "engine-1", False),
+            ("\n".join(records[:-1]), "", "engine-1", False),
+            ("\n".join(reversed(records)), "", "engine-1", False),
+            (data + "\n" + records[-1], "", "engine-1", False),
+            ("{", "", "engine-1", False),
+        ):
+            with patch(
+                "dispatch_core.host_lease.docker_lifecycle.process.check_output",
+                side_effect=["engine-1", history, live, "engine-1", "", engine],
+            ):
+                self.assertEqual(confirmed_removal(self.identity), expected)
