@@ -1,0 +1,40 @@
+name: Dispatch Core
+on: [push, pull_request]
+permissions:
+  contents: read
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, python: "3.12"}
+          - {os: macos-latest, python: "3.14"}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - if: runner.os == 'Linux'
+        run: python -B -m pip install --no-compile -r requirements-dev.txt
+      - if: runner.os == 'Linux'
+        run: |
+          python -B -m ruff format --check .
+          python -B -m ruff check .
+          python -B -m mypy --strict dispatch_core tests
+      - run: python -B -m unittest discover -s tests -v
+  verdict:
+    name: Required CI verdict
+    needs: check
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          CHECK_RESULT: ${{ needs.check.result }}
+        run: test "$CHECK_RESULT" = success
