@@ -634,7 +634,7 @@ class SchedulerTests(unittest.TestCase):
                 [dict[str, object], list[dict[str, object]], dict[str, object], Path],
                 bool,
             ],
-            scheduler._fits,
+            vars(scheduler)["_fits"],
         )
         limits: dict[str, object] = {
             "max_parallel": 2,
@@ -696,7 +696,9 @@ class SchedulerTests(unittest.TestCase):
             "pid": os.getpid(),
             "start": "definitely-not-this-start",
         }
-        owner_state = cast(Callable[[dict[str, object]], str], scheduler._owner_state)
+        owner_state = cast(
+            Callable[[dict[str, object]], str], vars(scheduler)["_owner_state"]
+        )
         self.assertEqual(owner_state(entry), "dead")
         with patch(
             "dispatch_core.host_lease.scheduler._start",

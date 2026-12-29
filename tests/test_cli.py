@@ -29,7 +29,7 @@ class CliTests(unittest.TestCase):
             "import pathlib,sys; data=pathlib.Path(sys.argv[1]).read_bytes(); assert data == b'actual output\\n'; print('validated')",
             "{output}",
         ]
-        self.target = {
+        self.target: dict[str, object] = {
             "argv": self.command,
             "validator": self.validator,
             "cwd": str(self.root),
@@ -37,7 +37,7 @@ class CliTests(unittest.TestCase):
             "priority": 3,
             "resources": {"cpu": 1, "memory": 1, "disk": 1, "exclusive": []},
         }
-        self.data = {
+        self.data: dict[str, object] = {
             "schema": "dispatch-config-v1",
             "root": str(self.root),
             "budget": {"max_jobs": 1, "cpu": 1, "memory": 100, "disk": 100},

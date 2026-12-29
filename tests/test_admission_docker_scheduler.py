@@ -4,6 +4,7 @@
 import json
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -40,7 +41,13 @@ class DockerSchedulerTests(unittest.TestCase):
                 patch.object(scheduler, "_group_absent", return_value=True),
                 patch.object(scheduler, "observe", return_value="active"),
             ):
-                self.assertEqual(scheduler._recover(parent, state), [entry])
+                self.assertEqual(
+                    cast(
+                        Callable[..., list[dict[str, object]]],
+                        vars(scheduler)["_recover"],
+                    )(parent, state),
+                    [entry],
+                )
                 self.assertFalse((scratch / "receipt.json").exists())
             with (
                 patch.object(scheduler, "_entries", return_value=[entry]),
@@ -49,7 +56,13 @@ class DockerSchedulerTests(unittest.TestCase):
                 patch.object(scheduler, "_group_absent", return_value=True),
                 patch.object(scheduler, "observe", return_value="terminal"),
             ):
-                self.assertEqual(scheduler._recover(parent, state), [])
+                self.assertEqual(
+                    cast(
+                        Callable[..., list[dict[str, object]]],
+                        vars(scheduler)["_recover"],
+                    )(parent, state),
+                    [],
+                )
                 self.assertEqual(
                     json.loads((scratch / "receipt.json").read_text())["status"],
                     "abandoned",
@@ -65,7 +78,13 @@ class DockerSchedulerTests(unittest.TestCase):
                 patch.object(scheduler, "_group_absent", return_value=True),
                 patch.object(scheduler, "observe") as observer,
             ):
-                self.assertEqual(scheduler._recover(parent, state), [entry])
+                self.assertEqual(
+                    cast(
+                        Callable[..., list[dict[str, object]]],
+                        vars(scheduler)["_recover"],
+                    )(parent, state),
+                    [entry],
+                )
                 observer.assert_not_called()
 
     def test_mode_owns_label_and_cid_and_holds_running_container(self) -> None:

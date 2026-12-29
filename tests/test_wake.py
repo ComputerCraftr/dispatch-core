@@ -234,7 +234,7 @@ class WakeTests(unittest.TestCase):
             'import pathlib,sys,time; pathlib.Path(sys.argv[1]).write_text(str(__import__("os").getpid())); time.sleep(30)',
             str(marker),
         ]
-        policy = {
+        policy: dict[str, object] = {
             "schema": "dispatch-config-v1",
             "root": str(root),
             "budget": {"max_jobs": 1, "cpu": 1, "memory": 10, "disk": 10},
