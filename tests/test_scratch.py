@@ -51,9 +51,7 @@ class ScratchTests(unittest.TestCase):
                 self.assertEqual(pid, owner.pid)
                 owner.kill()
                 owner.wait(timeout=10)
-                self.assertIsNone(
-                    os.waitid(os.P_PID, child, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-                )
+                self.assertEqual(os.waitpid(child, os.WNOHANG), (0, 0))
                 try:
                     self.assertEqual(
                         scratch.sweep_verified(worker, lambda _: False), (0, 1)
@@ -252,8 +250,7 @@ from dispatch_core.worker import Worker\nfrom dispatch_core import cli, scratch\
             self.assertEqual(scratch.sweep_verified(worker, lambda _: True), (0, 1))
             self.assertTrue(directory.exists())
             with self.assertRaises(ValueError):
-                with worker.retirement_fence(replace(claim, pid=0)):
-                    self.fail("invalid PID was accepted")
+                worker.retry(replace(claim, pid=0), verify_retired=lambda _: True)
             link = directory / "unknown"
             link.symlink_to(root)
             with self.assertRaises(ValueError):
