@@ -359,14 +359,15 @@ class Routes(unittest.TestCase):
         (self.root / "source").write_text("1" * 40)
         task = kinds.submit(self.config, lane)
         self.assertEqual(routing.parse_offer(self.request(lane)).task, task)
-        for override in [
+        overrides: list[dict[str, object]] = [
             {"capability": "other-v1"},
             {"contract_sha256": "f" * 64},
             {"argv": ["{runtime}", "{project}", "{floor}", "other"]},
             {"validator": ["{runtime}", "{project}", "{floor}", "{output}"]},
             {"timeout": 20},
             {"executable_sha256": "0" * 64},
-        ]:
+        ]
+        for override in overrides:
             bad = config | {"targets": {lane: target | override}}
             setup.publish_file(worker, routing.encode(bad), 0o600)
             with self.assertRaises(ValueError):
@@ -374,11 +375,12 @@ class Routes(unittest.TestCase):
         setup.publish_file(worker, routing.encode(config), 0o600)
         manifest = self.root / "authority.json"
         original = setup.private_json(manifest)
-        for change in [
+        changes: list[dict[str, object]] = [
             {"revision": 2},
             {"inputs": {"floor": "other"}},
             {"caps": {"cpu": 8}},
-        ]:
+        ]
+        for change in changes:
             setup.publish_file(manifest, routing.encode(original | change), 0o600)
             with self.assertRaises(ValueError):
                 cli.configured_worker(worker)
