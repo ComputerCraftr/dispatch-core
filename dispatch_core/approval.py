@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -79,6 +80,21 @@ def checked_tool(path: Path, digest: str) -> None:
         )
 
 
+def checked_input_tool(argv: list[str], digest: str) -> None:
+    """The running isolated venv can have a symlinked Python binary."""
+    path = Path(argv[0])
+    if (
+        sys.flags.isolated
+        and sys.prefix != sys.base_prefix
+        and path == Path(sys.executable)
+        and argv[1:3] == ["-IB", "-m"]
+        and path.parent.resolve(strict=True) == path.parent
+    ):
+        checked_tool(path.resolve(strict=True), digest)
+    else:
+        checked_tool(path, digest)
+
+
 def check_inputs(checks: object, home: Path) -> None:
     """Only local policy supplies argv. No substitutions from the transport."""
     from typing import cast
@@ -88,7 +104,7 @@ def check_inputs(checks: object, home: Path) -> None:
     for value in cast(list[object], checks):
         check = fields(value, {"argv", "executable_sha256", "stdout_sha256"})
         argv = list(arguments(check["argv"]))
-        checked_tool(Path(argv[0]), check["executable_sha256"])
+        checked_input_tool(argv, check["executable_sha256"])
         require(sha(setup.run_tool(argv, home=home)) == check["stdout_sha256"])
 
 
@@ -197,6 +213,10 @@ def approved(
     project = Path(str(policy["project"]))
     require(project.resolve(strict=True) == project and project.is_dir())
     expected = ""
+    if submit and "kind_sha256" in policy:
+        require(expected_policy is not None)
+        template = setup.private_json(config.parent / "kinds" / (offer.lane + ".json"))
+        require(sha(routing.encode(template)) == policy["kind_sha256"])
     fingerprint = sha(routing.encode(policy))
     after = _continuation(policy, config) if receipt is None else None
     if after is not None:

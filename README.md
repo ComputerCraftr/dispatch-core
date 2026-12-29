@@ -100,3 +100,36 @@ A lost response redelivers the same claim. Only independently verified
 retirement permits reassignment. A failed result stays failed after its
 notification. The owner ledger records the receipt before acknowledging the
 event. Neither status authorizes a repository change.
+
+### Reuse a source-aware lane
+
+An operator can provision one private `kinds/<lane>.json` next to
+`headless.json` for a versioned lane already approved in the receiver.
+Run `dispatch --config /absolute/path/headless.json route --kind audit-v1`.
+Only the lane name is accepted. The producer supplies no command, path, cap
+or revision. Use these exact fields in the operator file.
+
+| Field | Meaning |
+| --- | --- |
+| schema | `dispatch-kind-v1` |
+| lane | Same identifier as the file stem |
+| project | Canonical absolute owner checkout |
+| binding | Worker target digest including its fixed argv and validator |
+| caps | Exact integer cpu, memory, disk and timeout values matching the worker |
+| source_argv | Fixed local argument list starting with an absolute executable |
+| executable_sha256 | SHA-256 of that executable |
+
+The operator's source tool must reject dirty or unauthorized revisions.
+With `current` appended it emits a JSON object containing source, tree, pin
+and bundle identifiers. With `verify COMMIT` appended it reproduces the
+same bytes from immutable objects, so a later checkout can advance safely.
+A fresh private approval and ticket bind these facts to the configured
+worker and resource request. The original route and notification paths
+handle delivery. A generated approval cannot be resubmitted via `--task`.
+
+The worker must independently authenticate all four identifiers and reject
+mismatches before executing the approved action. One read-only example is
+the paired tooling wheel's `git_support.source_revision` connectivity audit.
+It accepts published history above a configured anchor and runs no checked-out
+code. Configure both endpoints once. Changes to the command, authority,
+interpreter or budget require operator review.

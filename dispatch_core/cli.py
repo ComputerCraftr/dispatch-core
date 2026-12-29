@@ -634,7 +634,9 @@ def main() -> None:
     modes.add_argument("--serve", action="store_true")
     sub.add_parser("receive")
     route = sub.add_parser("route")
-    route.add_argument("--task", required=True)
+    route_mode = route.add_mutually_exclusive_group(required=True)
+    route_mode.add_argument("--task")
+    route_mode.add_argument("--kind")
     args = parser.parse_args()
     if args.action == "submit":
         argv = args.argv[1:] if args.argv and args.argv[0] == "--" else args.argv
@@ -660,8 +662,11 @@ def main() -> None:
             claim = start_worker(args.config).run_once()
             print(json.dumps({"task": claim.task if claim else None}))
     elif args.action == "route":
-        approval = importlib.import_module(f"{__package__}.approval")
-        print(json.dumps({"task": approval.submit(args.config, args.task)}))
+        module = "kinds" if args.kind else "approval"
+        producer = importlib.import_module(f"{__package__}.{module}")
+        print(
+            json.dumps({"task": producer.submit(args.config, args.kind or args.task)})
+        )
     else:
         receiver = importlib.import_module(f"{__package__}.receiver")
         receiver.serve(args.config)

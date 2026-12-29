@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from lease_fixture import monitored_worker
 
-from dispatch_core import approval, cli, database, notifications, routing, setup
+from dispatch_core import approval, cli, database, kinds, notifications, routing, setup
 from dispatch_core.worker import RetiredFailure
 
 
@@ -286,6 +286,79 @@ class Routes(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.pulse(old, 4)
         self.pulse(current, 1)
+
+    def install_kind(self) -> Path:
+        (self.root / "approved").chmod(0o700)
+        (self.root / "kinds").mkdir(mode=0o700)
+        lane = self.lanes[0]
+        path = self.root / "kinds" / (lane + ".json")
+        exe = Path(sys.executable).resolve(strict=True)
+        policy = dict(
+            schema="dispatch-kind-v1",
+            lane=lane,
+            binding="e" * 64,
+            project=str(self.root),
+            caps=dict(cpu=1, memory=1024, disk=4096, timeout=self.timeout),
+            source_argv=[str(exe), "-I", "-B", str(self.root / "probe.py")],
+            executable_sha256=routing.digest(exe.read_bytes()),
+        )
+        setup.publish_file(path, routing.encode(policy), 0o600)
+        (self.root / "probe.py").write_text(
+            "import json,sys,pathlib\n"
+            "s=pathlib.Path(__file__).with_name('source').read_text() if sys.argv[1]=='current' else sys.argv[2]\n"
+            "print(json.dumps(dict(source=s,tree='b'*40,pin='c'*40,bundle='d'*64)))\n"
+        )
+        return path
+
+    def test_kind_across_source_changes_with_exact_capacity_and_command(self) -> None:
+        kind = self.install_kind()
+        lane = self.lanes[0]
+        tasks = []
+        for char in ("1", "2"):
+            (self.root / "source").write_text(char * 40)
+            tasks.append(kinds.submit(self.config, lane))
+        self.assertNotEqual(tasks[0], tasks[1])
+        self.bindings[lane] = "9" * 64
+        self.assertFalse(self.request(lane))
+        self.bindings[lane] = "e" * 64
+        self.timeout += 1
+        self.assertFalse(self.request(lane))
+        self.timeout -= 1
+        for char, task in zip(("1", "2"), tasks, strict=True):
+            raw = self.request(lane)
+            offer = routing.parse_offer(raw)
+            self.assertEqual(task, offer.task)
+            self.assertEqual(json.loads(offer.parameters)["source"], char * 40)
+            with self.assertRaises(ValueError):
+                approval.submit(self.config, task)
+            self.handler(
+                routing.RESULT
+                + routing.encode(
+                    dict(offer=json.loads(raw), passed=True, output=b"verified".hex())
+                )
+            )
+        self.assertFalse(self.request(lane))
+        self.assertNotIn("source", setup.private_json(kind))
+
+    def test_kind_refuses_malformed_source_and_argv_override(self) -> None:
+        kind = self.install_kind()
+        (self.root / "source").write_text("not-an-id")
+        with self.assertRaises(ValueError):
+            kinds.submit(self.config, self.lanes[0])
+        for name in ("../docs-v1", "docs-v1 --exec"):
+            with self.assertRaises(ValueError):
+                kinds.submit(self.config, name)
+        (self.root / "source").write_text("1" * 40)
+        config = setup.private_json(kind)
+        for bad in (
+            {"argv": ["/bin/sh"]},
+            {"executable_sha256": "0" * 64},
+            {"caps": {"cpu": 0}},
+        ):
+            setup.publish_file(kind, routing.encode(config | bad), 0o600)
+            with self.assertRaises(ValueError):
+                kinds.submit(self.config, self.lanes[0])
+        self.assertFalse(self.request(self.lanes[0]))
 
     def test_closed_parameter_schema_and_policy(self) -> None:
         with self.assertRaises(ValueError):
