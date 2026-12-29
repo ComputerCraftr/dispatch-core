@@ -272,7 +272,7 @@ class SetupTests(unittest.TestCase):
                 connection.execute("DELETE FROM work WHERE phase = 'running'")
             import dispatch_core.setup as setup_module
 
-            original_atomic = setup_module._atomic
+            original_atomic = setup_module.publish_file
             failed = False
 
             def fail_once(path: Path, data: bytes, mode: int) -> None:
@@ -283,7 +283,7 @@ class SetupTests(unittest.TestCase):
                 original_atomic(path, data, mode)
 
             with (
-                patch("dispatch_core.setup._atomic", side_effect=fail_once),
+                patch("dispatch_core.setup.publish_file", side_effect=fail_once),
                 self.assertRaises(OSError),
             ):
                 install(
@@ -306,17 +306,17 @@ class SetupTests(unittest.TestCase):
         self.assertTrue((paths.data / "versions" / digest).is_dir())
 
     def test_installer_lock_excludes_second_owner(self) -> None:
-        from dispatch_core.setup import _installation_lock
+        from dispatch_core.setup import installation_lock
 
         paths = layout(self.home, "linux")
         private_directory(paths.state, self.home)
         with (
-            _installation_lock(paths.state),
+            installation_lock(paths.state),
             self.assertRaises(BlockingIOError),
-            _installation_lock(paths.state),
+            installation_lock(paths.state),
         ):
             self.fail("second installer acquired lock")
-        with _installation_lock(paths.state):
+        with installation_lock(paths.state):
             pass
 
     def test_wheel_rejects_link_and_traversal(self) -> None:

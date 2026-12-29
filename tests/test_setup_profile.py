@@ -7,8 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from dispatch_core.agent_profile import load_profile
 from dispatch_core.setup import install
-from dispatch_core.setup_profile import validate_profile
 
 
 class SetupProfileTests(unittest.TestCase):
@@ -40,7 +40,7 @@ class SetupProfileTests(unittest.TestCase):
                     encoding="utf-8",
                 )
                 path.chmod(0o600)
-                self.assertEqual(validate_profile(path).adapter, adapter)
+                self.assertEqual(load_profile(path).adapter, adapter)
             self.assertFalse(marker.exists())
 
     def test_invalid_profile_fails_before_setup_mutation(self) -> None:

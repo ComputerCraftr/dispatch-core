@@ -127,7 +127,7 @@ def load_profile(path: Path) -> AgentProfile:
     )
 
 
-def _argv(profile: AgentProfile, event: str, last: Path) -> list[str]:
+def consumer_argv(profile: AgentProfile, event: str, last: Path) -> list[str]:
     prompt = f"Dispatch notification {event}. Respond with exactly DISPATCH_ACCEPTED {event}."
     if profile.adapter == "codex-exec":
         return [
@@ -228,21 +228,12 @@ def _codex_result(
         ]
     except (ValueError, UnicodeError):
         return "unknown"
-    started = [
-        row
-        for row in rows
-        if isinstance(row, dict) and row.get("type") == "thread.started"
-    ]
-    turn_start = [
-        row
-        for row in rows
-        if isinstance(row, dict) and row.get("type") == "turn.started"
-    ]
-    completed = [
-        row
-        for row in rows
-        if isinstance(row, dict) and row.get("type") == "turn.completed"
-    ]
+    if any(not isinstance(item, dict) for item in rows):
+        return "unknown"
+    records = cast(list[dict[str, object]], rows)
+    started = [row for row in records if row.get("type") == "thread.started"]
+    turn_start = [row for row in records if row.get("type") == "turn.started"]
+    completed = [row for row in records if row.get("type") == "turn.completed"]
     if (
         len(started) != 1
         or started[0].get("thread_id") != profile.conversation
@@ -251,10 +242,7 @@ def _codex_result(
         or rows.index(started[0]) >= rows.index(turn_start[0])
         or rows.index(turn_start[0]) >= rows.index(completed[0])
         or rows[-1] != completed[0]
-        or any(
-            not isinstance(row, dict) or row.get("type") in ("error", "turn.failed")
-            for row in rows
-        )
+        or any(row.get("type") in (None, "error", "turn.failed") for row in records)
     ):
         return "unknown"
     return "accepted"
@@ -319,7 +307,7 @@ def deliver(profile: AgentProfile, event: str) -> str:
                         raise ValueError("invalid last message")
 
                 code = run_group(
-                    _argv(profile, event, last),
+                    consumer_argv(profile, event, last),
                     cwd=profile.project,
                     timeout=profile.timeout,
                     env={

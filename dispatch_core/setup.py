@@ -13,7 +13,7 @@ import re
 import sqlite3
 import stat
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -228,7 +228,7 @@ def _intake_journals(path: Path) -> set[Path]:
         raise ValueError("invalid receiver configuration")
     for item in cast(list[object], value["rules"]):
         if not isinstance(item, dict):
-            raise ValueError("expected a receiver rule")
+            raise TypeError("expected a receiver rule")
         row = cast(dict[str, object], item)
         if row.get("kind") not in (
             "pull",
@@ -267,7 +267,7 @@ def _check_work(db: object) -> None:
 
 
 @contextmanager
-def held_journals(paths: tuple[Path, ...]) -> Iterator[tuple[sqlite3.Connection, ...]]:
+def held_journals(paths: tuple[Path, ...]) -> Generator[tuple[sqlite3.Connection, ...]]:
     """Hold all known journals in canonical order through a stopped-service switch."""
     if paths != tuple(sorted(set(paths))):
         raise ValueError("journal paths must be unique and canonical")
@@ -487,7 +487,7 @@ def _service_down(paths: Layout, platform: str) -> None:
         raise ValueError("unsupported platform")
 
 
-def _atomic(path: Path, data: bytes, mode: int) -> None:
+def publish_file(path: Path, data: bytes, mode: int) -> None:
     import tempfile
 
     fd, name = tempfile.mkstemp(prefix=".dispatch-", dir=path.parent)
@@ -706,7 +706,7 @@ def _switch(
             _link(current, target)
             changed = True
             for path, data in files.items():
-                _atomic(path, data, 0o700 if path.name == "run" else 0o600)
+                publish_file(path, data, 0o700 if path.name == "run" else 0o600)
             record = {
                 "schema": "dispatch-user-install-v1",
                 "revision": revision,
@@ -719,7 +719,7 @@ def _switch(
             }
             import json
 
-            _atomic(
+            publish_file(
                 paths.state / "installation.json",
                 json.dumps(record, sort_keys=True).encode() + b"\n",
                 0o600,
@@ -745,11 +745,11 @@ def _rollback(
         if original is None:
             path.unlink(missing_ok=True)
         else:
-            _atomic(path, original, 0o700 if path.name == "run" else 0o600)
+            publish_file(path, original, 0o700 if path.name == "run" else 0o600)
     if old_marker is None:
         marker_path.unlink(missing_ok=True)
     else:
-        _atomic(marker_path, old_marker, 0o600)
+        publish_file(marker_path, old_marker, 0o600)
 
 
 def status(
@@ -822,14 +822,14 @@ def _uninstall(home: Path, platform: str, *, xdg: dict[str, str] | None = None) 
         except BaseException:
             _link(current, old_link)
             for path, data in backups.items():
-                _atomic(path, data, 0o700 if path.name == "run" else 0o600)
-            _atomic(marker, marker_data, 0o600)
+                publish_file(path, data, 0o700 if path.name == "run" else 0o600)
+            publish_file(marker, marker_data, 0o600)
             raise
     return "uninstalled"
 
 
 @contextmanager
-def _installation_lock(state: Path) -> Iterator[None]:
+def installation_lock(state: Path) -> Generator[None]:
     """Serialize installers without replacing or unlinking the lock inode."""
     import fcntl
 
@@ -864,9 +864,9 @@ def install(
 ) -> str:
     """Install a stopped service under the local installer lock."""
     if agent_profile is not None:
-        from .setup_profile import validate_profile
+        from .agent_profile import load_profile
 
-        validate_profile(agent_profile)
+        load_profile(agent_profile)
     overrides = (
         {}
         if xdg is None or platform != "linux"
@@ -880,7 +880,7 @@ def install(
     _ensure(paths.state, home, overrides)
     if paths.state.lstat().st_mode & 0o077:
         raise ValueError("state directory must be private")
-    with _installation_lock(paths.state):
+    with installation_lock(paths.state):
         return _install(
             home, platform, wheel, digest, revision, bootstrap=bootstrap, xdg=xdg
         )
@@ -892,7 +892,7 @@ def uninstall(home: Path, platform: str, *, xdg: dict[str, str] | None = None) -
         return "absent"
     if paths.state.lstat().st_mode & 0o077:
         raise ValueError("state directory must be private")
-    with _installation_lock(paths.state):
+    with installation_lock(paths.state):
         return _uninstall(home, platform, xdg=xdg)
 
 

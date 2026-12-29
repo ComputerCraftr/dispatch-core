@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from dispatch_core.agent_profile import _argv, load_profile
+from dispatch_core.agent_profile import consumer_argv, load_profile
 
 _EVENT = "a" * 64
 _THREAD = "2e802ab0-2f6a-4f5a-9b26-e8979eae251d"
@@ -121,7 +121,7 @@ class AgentProfileTests(unittest.TestCase):
     def test_agy_success_is_unverified_and_never_acknowledged(self) -> None:
         self.profile["adapter"] = "agy-print"
         self.fixture("print('{}')\n")
-        args = _argv(load_profile(self.config), _EVENT, self.root / "last")
+        args = consumer_argv(load_profile(self.config), _EVENT, self.root / "last")
         self.assertEqual(
             args[1:7],
             [
