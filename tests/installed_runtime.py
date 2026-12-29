@@ -75,6 +75,22 @@ def inspect_wheel(wheel: Path) -> None:
             raise ValueError("unexpected runtime dependency")
 
 
+def consumer_python() -> str:
+    """Choose a trusted interpreter without modifying a shared binary."""
+    for candidate in (Path(sys.executable), Path("/usr/bin/python3")):
+        path = candidate.resolve()
+        if not path.is_file():
+            continue
+        info = path.stat()
+        if (
+            info.st_uid in (0, os.getuid())
+            and not info.st_mode & 0o022
+            and os.access(path, os.X_OK)
+        ):
+            return str(path)
+    raise ValueError("no trusted wake consumer interpreter")
+
+
 def smoke(python: Path, root: Path, env: dict[str, str]) -> None:
     queue = root / "queue"
     queue.mkdir(mode=0o700)
@@ -117,12 +133,12 @@ def smoke(python: Path, root: Path, env: dict[str, str]) -> None:
         "receipt_sha256": hashlib.sha256(b"verified\n").hexdigest(),
     }:
         raise ValueError("installed worker did not qualify expected receipt")
-    consumer_python = str(Path(sys.executable).resolve())
+    consumer = consumer_python()
     wake = {
         "schema": "dispatch-wake-v1",
         "root": str(queue),
         "argv": [
-            consumer_python,
+            consumer,
             "-I",
             "-B",
             "-c",
@@ -151,7 +167,9 @@ def smoke(python: Path, root: Path, env: dict[str, str]) -> None:
 
 def main() -> None:
     requirements()
-    executable = str(Path(sys.executable).resolve())
+    executable = sys.executable
+    if not executable or not Path(executable).is_absolute():
+        raise ValueError("absolute build interpreter required")
     with tempfile.TemporaryDirectory(prefix="dispatch-wheel-") as temporary:
         scratch = Path(temporary).resolve()
         env = {
