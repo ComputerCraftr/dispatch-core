@@ -213,32 +213,40 @@ def journal_paths(config: Path) -> tuple[Path, ...]:
         if name == "worker.json":
             result.add(_journal_path(str(worker_journal(path))))
             continue
-        value = _private_json(path)
-        if value.get("schema") != "dispatch-intake-v1" or not isinstance(
-            value.get("rules"), list
-        ):
-            raise ValueError("invalid receiver configuration")
-        for item in cast(list[object], value["rules"]):
-            if not isinstance(item, dict):
-                raise ValueError("expected a receiver rule")
-            row = cast(dict[str, object], item)
-            if row.get("kind") not in (
-                "pull",
-                "completion",
-                "replay",
-                "enqueue",
-            ):
-                raise ValueError("unsupported receiver rule")
-            if row["kind"] != "enqueue":
-                result.add(_journal_path(row.get("journal")))
-            elif "journal" in row:
-                result.add(_journal_path(row["journal"]))
-            if row["kind"] == "enqueue":
-                target = row.get("config")
-                if not isinstance(target, str):
-                    raise ValueError("missing target configuration")
-                result.add(_journal_path(str(worker_journal(Path(target)))))
+        result.update(_intake_journals(path))
     return tuple(sorted(result))
+
+
+def _intake_journals(path: Path) -> set[Path]:
+    from .cli import worker_journal
+
+    result: set[Path] = set()
+    value = _private_json(path)
+    if value.get("schema") != "dispatch-intake-v1" or not isinstance(
+        value.get("rules"), list
+    ):
+        raise ValueError("invalid receiver configuration")
+    for item in cast(list[object], value["rules"]):
+        if not isinstance(item, dict):
+            raise ValueError("expected a receiver rule")
+        row = cast(dict[str, object], item)
+        if row.get("kind") not in (
+            "pull",
+            "completion",
+            "replay",
+            "enqueue",
+        ):
+            raise ValueError("unsupported receiver rule")
+        if row["kind"] != "enqueue":
+            result.add(_journal_path(row.get("journal")))
+        elif "journal" in row:
+            result.add(_journal_path(row["journal"]))
+        if row["kind"] == "enqueue":
+            target = row.get("config")
+            if not isinstance(target, str):
+                raise ValueError("missing target configuration")
+            result.add(_journal_path(str(worker_journal(Path(target)))))
+    return result
 
 
 def _check_work(db: object) -> None:
