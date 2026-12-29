@@ -34,8 +34,8 @@ def enroll_request(
     entry_ref: list[dict[str, object]],
 ) -> tuple[dict[str, object], dict[str, object] | None]:
     with _transaction(directory, deadline) as lock_identity:
-        state = owner._read_state(directory, limits, lock_identity, profile)
-        entries = owner._recover(directory, state)
+        state = owner.read_state(directory, limits, lock_identity, profile)
+        entries = owner.recover_entries(directory, state)
         same = next(
             (
                 item
@@ -47,7 +47,7 @@ def enroll_request(
         supplied = request["_resume_token"]
         if same is not None:
             if supplied is None:
-                duplicate = owner._receipt(entry, "duplicate", None)
+                duplicate = owner.reservation_receipt(entry, "duplicate", None)
                 duplicate["shard_id"] = fair_id
                 return entry, duplicate
             record = _object(same.get("resume"), {"token_hash", "boot", "expires"})
@@ -111,8 +111,8 @@ def _reserve_once(
     generation: str,
 ) -> bool:
     with _transaction(directory, deadline) as lock_identity:
-        state = owner._read_state(directory, limits, lock_identity, profile)
-        entries = owner._recover(directory, state)
+        state = owner.read_state(directory, limits, lock_identity, profile)
+        entries = owner.recover_entries(directory, state)
         own = next(
             (
                 item
@@ -132,7 +132,7 @@ def _reserve_once(
             for item in waiting
             if _integer(item["ticket"]) < _integer(own["ticket"])
         )
-        if owner._fits(own, active, limits, directory, earlier):
+        if owner.fits(own, active, limits, directory, earlier):
             own["phase"] = "reserved"
             state["entries"] = entries
             _atomic(directory / "state.json", state)
@@ -173,8 +173,8 @@ def _requeue_timed_out(
     entry: dict[str, object],
 ) -> dict[str, object]:
     with _transaction(directory, time.monotonic() + 5) as lock_identity:
-        state = owner._read_state(directory, limits, lock_identity, profile)
-        entries = owner._recover(directory, state)
+        state = owner.read_state(directory, limits, lock_identity, profile)
+        entries = owner.recover_entries(directory, state)
         own = next(
             (
                 item
@@ -202,7 +202,7 @@ def _requeue_timed_out(
             ):
                 raise owner.SchedulerError("resume expired before requeue") from None
         own["phase"], own["resume"] = "requeue", record
-        result = owner._receipt(entry, "requeue", None)
+        result = owner.reservation_receipt(entry, "requeue", None)
         result["resume_token"], result["expires_monotonic"] = (
             token,
             record["expires"],
@@ -227,7 +227,7 @@ def admission_failure(
     generation: str,
     request: dict[str, object],
     entry: dict[str, object],
-    update: owner._ReservationUpdate,
+    update: owner.ReservationUpdate,
 ) -> dict[str, object] | None:
     if (
         enrolled
@@ -248,7 +248,9 @@ def admission_failure(
             if isinstance(error, TimeoutError)
             else "error"
         )
-        result = owner._receipt(entry, status, 128 + pending[0] if pending else None)
+        result = owner.reservation_receipt(
+            entry, status, 128 + pending[0] if pending else None
+        )
         result["error"] = str(error)[:500]
         update("completed", receipt=result, remove=True)
         if isinstance(error, Exception):

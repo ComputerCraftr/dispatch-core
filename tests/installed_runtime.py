@@ -103,7 +103,7 @@ def smoke(python: Path, root: Path, env: dict[str, str]) -> None:
         "import pathlib,sys; assert pathlib.Path(sys.argv[1]).read_bytes()==b'local-control\\n'; print('verified')",
         "{output}",
     ]
-    config = {
+    config: dict[str, object] = {
         "schema": "dispatch-config-v1",
         "root": str(queue),
         "budget": {"max_jobs": 1, "cpu": 1, "memory": 1024, "disk": 1024},

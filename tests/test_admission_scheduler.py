@@ -634,7 +634,7 @@ class SchedulerTests(unittest.TestCase):
                 [dict[str, object], list[dict[str, object]], dict[str, object], Path],
                 bool,
             ],
-            vars(scheduler)["_fits"],
+            scheduler.fits,
         )
         limits: dict[str, object] = {
             "max_parallel": 2,

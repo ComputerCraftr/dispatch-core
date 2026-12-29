@@ -177,7 +177,7 @@ def _group_absent(entry: dict[str, object]) -> bool:
     return False
 
 
-def _receipt(
+def reservation_receipt(
     entry: dict[str, object], status: str, exit_code: int | None
 ) -> dict[str, object]:
     record: dict[str, object] = {
@@ -193,7 +193,7 @@ def _receipt(
     return record
 
 
-def _read_state(
+def read_state(
     directory: Path,
     limits: dict[str, object],
     lock_identity: tuple[int, int],
@@ -278,12 +278,12 @@ def _recover_receipt(
                 raise SchedulerError("requeue receipt does not match waiting state")
             _atomic(
                 directory / f"receipt-{entry['job_id']}-abandoned.json",
-                _receipt(entry, "abandoned", None),
+                reservation_receipt(entry, "abandoned", None),
             )
     elif phase == "completed":
         return False
     else:
-        _atomic(receipt, _receipt(entry, "abandoned", None))
+        _atomic(receipt, reservation_receipt(entry, "abandoned", None))
     return True
 
 
@@ -382,7 +382,9 @@ def _recovery_owner(entry: dict[str, object], starts: dict[int, str]) -> str:
     return "process" if _owner_state(entry, starts) == "dead" else "keep"
 
 
-def _recover(directory: Path, state: dict[str, object]) -> list[dict[str, object]]:
+def recover_entries(
+    directory: Path, state: dict[str, object]
+) -> list[dict[str, object]]:
     result: list[dict[str, object]] = []
     deferred: list[dict[str, object]] = []
     docker_probed = False
@@ -428,7 +430,7 @@ def _recover(directory: Path, state: dict[str, object]) -> list[dict[str, object
     return result
 
 
-def _fits(
+def fits(
     entry: dict[str, object],
     active: list[dict[str, object]],
     limits: dict[str, object],
@@ -478,7 +480,7 @@ def _fits(
     return max_load == 0 or load * 1000 <= max_load
 
 
-class _ReservationUpdate(Protocol):
+class ReservationUpdate(Protocol):
     def __call__(
         self,
         phase: str,
@@ -502,7 +504,7 @@ def _supervise_request(
     docker_config: dict[str, object] | None,
     generation: str,
     stdout: int | None,
-    update: _ReservationUpdate,
+    update: ReservationUpdate,
 ) -> dict[str, object]:
     def started(group: int) -> None:
         update("running", group=group)
@@ -587,7 +589,7 @@ def _supervise_request(
         exit_code = None
         status = "timeout"
     except groups.GroupUnverified as error:
-        result = _receipt(entry, "unverified", None)
+        result = reservation_receipt(entry, "unverified", None)
         result["error"] = str(error)[:500]
         result["group"] = entry["group"]
         if docker_config is not None:
@@ -599,16 +601,16 @@ def _supervise_request(
         if not isinstance(error, Exception):
             raise
         if bridge_failed:
-            result = _receipt(entry, "unverified", None)
+            result = reservation_receipt(entry, "unverified", None)
             result["error"] = str(error)[:500]
             update("bridge-uncertain", receipt=result)
             return result
         if docker_config is not None:
-            result = _receipt(entry, "unverified", None)
+            result = reservation_receipt(entry, "unverified", None)
             result["error"] = str(error)[:500]
             update("uncertain", receipt=result)
             return result
-        result = _receipt(entry, "error", None)
+        result = reservation_receipt(entry, "error", None)
         result["error"] = str(error)[:500]
         update("completed", receipt=result)
         update("completed", remove=True)
@@ -619,13 +621,13 @@ def _supervise_request(
         # Re-authenticate even when stop lost its reply or the run exited concurrently.
         retired = check_docker()
     if not retired:
-        result = _receipt(entry, "unverified", None)
+        result = reservation_receipt(entry, "unverified", None)
         result["client_status"] = status
         result["docker"] = entry["docker"]
         result["docker_observation"] = last_docker_observation
         update("uncertain", receipt=result)
         return result
-    result = _receipt(entry, status, exit_code)
+    result = reservation_receipt(entry, status, exit_code)
     if docker_config is not None:
         result["docker"] = entry["docker"]
         result["docker_observation"] = last_docker_observation
@@ -719,8 +721,8 @@ def run_request(value: object, *, stdout: int | None = None) -> dict[str, object
         admitted_scratch: str | None = None,
     ) -> None:
         with _transaction(directory, transaction_deadline()) as lock_identity:
-            state = _read_state(directory, limits, lock_identity, profile)
-            entries = _recover(directory, state)
+            state = read_state(directory, limits, lock_identity, profile)
+            entries = recover_entries(directory, state)
             own = next(
                 (
                     item

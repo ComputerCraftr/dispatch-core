@@ -44,7 +44,7 @@ class DockerSchedulerTests(unittest.TestCase):
                 self.assertEqual(
                     cast(
                         Callable[..., list[dict[str, object]]],
-                        vars(scheduler)["_recover"],
+                        scheduler.recover_entries,
                     )(parent, state),
                     [entry],
                 )
@@ -59,7 +59,7 @@ class DockerSchedulerTests(unittest.TestCase):
                 self.assertEqual(
                     cast(
                         Callable[..., list[dict[str, object]]],
-                        vars(scheduler)["_recover"],
+                        scheduler.recover_entries,
                     )(parent, state),
                     [],
                 )
@@ -81,7 +81,7 @@ class DockerSchedulerTests(unittest.TestCase):
                 self.assertEqual(
                     cast(
                         Callable[..., list[dict[str, object]]],
-                        vars(scheduler)["_recover"],
+                        scheduler.recover_entries,
                     )(parent, state),
                     [entry],
                 )
