@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 
 from lease_fixture import monitored_worker
 from test_roundtrip import identity
+from wake_fixture import copied_consumer
 
 from dispatch_core import (
     approval,
@@ -143,7 +144,7 @@ class AttachmentTests(unittest.TestCase):
     def test_actual_worker_supplies_original_parameters_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            runtime = Path(sys.executable).resolve()
+            runtime = Path(copied_consumer(root))
             payload = bytes(range(256)) * 80
             raw = routing.parameters(routing.encode(parameters(payload)))
             program = "import os,json,base64,hashlib; x=json.load(open(os.environ['DISPATCH_PARAMETERS_FILE'])); print(hashlib.sha256(base64.b64decode(x['attachment'])).hexdigest())"
