@@ -218,7 +218,9 @@ class SetupTests(unittest.TestCase):
                 records.append((name, "sha256=" + digest, str(len(data))))
 
             for path in sorted((source / "dispatch_core").rglob("*.py")):
-                add(path.relative_to(source).as_posix(), path.read_bytes())
+                if path.name != "headless.py":
+                    add(path.relative_to(source).as_posix(), path.read_bytes())
+            add("dispatch_core/headless.py", b"import sys\nprint(repr(sys.argv[1:]))\n")
             add(
                 "dispatch_core-0.1.dist-info/METADATA",
                 b"Metadata-Version: 2.1\nName: dispatch-core\nVersion: 0.1\n",
@@ -292,6 +294,19 @@ class SetupTests(unittest.TestCase):
                 ),
                 "unchanged",
             )
+            from dispatch_core.setup import _run
+
+            headless_entry = paths.data / "venv/bin/dispatch-headless"
+            self.assertTrue(headless_entry.is_file())
+            self.assertNotIn(b".stage-", headless_entry.read_bytes())
+            self.assertIn(b"dispatch_core.headless", headless_entry.read_bytes())
+            self.assertEqual(
+                _run([str(headless_entry), "fixture path"], home=self.home).strip(),
+                b"['fixture path']",
+            )
+            entry = paths.data / "venv/bin/dispatch"
+            self.assertNotIn(b".stage-", entry.read_bytes())
+            self.assertIn(b"usage:", _run([str(entry), "--help"], home=self.home))
             old_link = os.readlink(paths.data / "venv")
             old_marker = (paths.state / "installation.json").read_bytes()
             second_dir = self.home / "second"
@@ -352,6 +367,104 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(journal.is_file())
         self.assertTrue(config.is_file())
         self.assertTrue((paths.data / "versions" / digest).is_dir())
+
+    def test_optional_macos_files_and_safe_legacy_upgrade(self) -> None:
+        import plistlib
+
+        from dispatch_core.setup import _check_managed, _service_files
+
+        paths = layout(self.home, "darwin")
+        for directory in (paths.config, paths.state, paths.service, paths.data):
+            private_directory(directory, self.home)
+        receive = paths.config / "receive.json"
+        receive.write_text("{}")
+        receive.chmod(0o600)
+        final = paths.data / "versions" / ("a" * 64)
+        python = paths.data / "venv/bin/python"
+        original = _service_files(self.home, "darwin", paths, python, final)
+        old = {}
+        for path, data in original.items():
+            path.write_bytes(data)
+            path.chmod(0o600)
+            old[str(path)] = hashlib.sha256(data).hexdigest()
+        previous: dict[str, object] = {"files": old}
+        root = self.home / "queue"
+        root.mkdir(mode=0o700)
+        headless = paths.config / "headless.json"
+        headless.write_text(json.dumps({"root": str(root)}))
+        headless.chmod(0o600)
+        files = _service_files(self.home, "darwin", paths, python, final)
+        self.assertEqual(len(files), 4)
+        _check_managed(files, previous, allow_additions=True)
+        with self.assertRaises(ValueError):
+            _check_managed(files, previous)
+        wake = json.loads(files[paths.config / "armed-wake.json"])
+        self.assertEqual(
+            wake["argv"], [str(final / "bin/dispatch-headless"), str(headless)]
+        )
+        self.assertEqual(
+            (wake["root"], wake["timeout"], wake["retry_seconds"]), (str(root), 180, 15)
+        )
+        label = "org.dispatch-core.headless-wake"
+        plist = plistlib.loads(files[paths.service / (label + ".plist")])
+        self.assertEqual(
+            plist["ProgramArguments"][-7:],
+            [
+                str(final / "bin/python"),
+                "-IBu",
+                "-m",
+                "dispatch_core.wake",
+                "--serve",
+                "--config",
+                str(paths.config / "armed-wake.json"),
+            ],
+        )
+        approval = plistlib.loads(
+            files[paths.service / "org.dispatch-core.approved-targets.plist"]
+        )
+        self.assertEqual(
+            approval["WatchPaths"],
+            [str(paths.config / "approved"), str(paths.data / "intake")],
+        )
+        self.assertEqual(
+            approval["ProgramArguments"][-5:],
+            [
+                str(final / "bin/python"),
+                "-IBu",
+                "-m",
+                "dispatch_core.approval",
+                str(headless),
+            ],
+        )
+        unmanaged = paths.config / "armed-wake.json"
+        unmanaged.write_text("{}")
+        unmanaged.chmod(0o600)
+        with self.assertRaises(ValueError):
+            _check_managed(files, previous, allow_additions=True)
+
+    def test_linux_poller_selected_only_by_private_config(self) -> None:
+        from dispatch_core.setup import _service_files
+
+        paths = layout(self.home, "linux")
+        for directory in (paths.config, paths.state, paths.service, paths.data):
+            private_directory(directory, self.home)
+        worker = paths.config / "worker.json"
+        worker.write_text("{}")
+        worker.chmod(0o600)
+        final = paths.data / "versions" / ("b" * 64)
+        run = paths.service / "run"
+        python = paths.data / "venv/bin/python"
+        baseline = _service_files(self.home, "linux", paths, python, final)[run]
+        self.assertIn(b"worker --serve", baseline)
+        poller = paths.config / "poller.json"
+        poller.write_text("{}")
+        poller.chmod(0o600)
+        selected = _service_files(self.home, "linux", paths, python, final)[run]
+        self.assertIn(b"-m dispatch_core.poller --config", selected)
+        self.assertNotIn(b"worker --serve", selected)
+        poller.chmod(0o644)
+        with self.assertRaises(ValueError):
+            _service_files(self.home, "linux", paths, python, final)
 
     def test_installer_lock_excludes_second_owner(self) -> None:
         from dispatch_core.setup import installation_lock

@@ -214,6 +214,12 @@ def journal_paths(config: Path) -> tuple[Path, ...]:
             result.add(_journal_path(str(worker_journal(path))))
             continue
         result.update(_intake_journals(path))
+    headless = config / "headless.json"
+    if headless.exists() or headless.is_symlink():
+        root = _private_json(headless).get("root")
+        if not isinstance(root, str):
+            raise ValueError("invalid headless journal root")
+        result.add(_journal_path(str(Path(root) / "dispatch.sqlite")))
     return tuple(sorted(result))
 
 
@@ -231,6 +237,7 @@ def _intake_journals(path: Path) -> set[Path]:
             raise TypeError("expected a receiver rule")
         row = cast(dict[str, object], item)
         if row.get("kind") not in (
+            "routes",
             "pull",
             "completion",
             "replay",
@@ -472,6 +479,10 @@ def _stage_version(
         home=home,
     )
     _verify_installed(python, wheel, home=home)
+    from .installed import headless_launcher, launcher
+
+    publish_file(stage / "bin/dispatch", launcher(final), 0o700)
+    publish_file(stage / "bin/dispatch-headless", headless_launcher(final), 0o700)
     marker_path = stage / "install.json"
     marker_path.write_text(
         json.dumps(
@@ -494,27 +505,9 @@ LABEL = "org.dispatch-core.service"
 
 
 def _service_down(paths: Layout, platform: str) -> None:
-    """Prove the managed supervisor is not active; uncertainty refuses changes."""
-    if platform == "darwin":
-        status, output = _supervise(["/bin/launchctl", "list"], home=paths.data)
-        if status != 0:
-            raise ValueError("launchd state is unknown")
-        if any(
-            line.split()[-1:] == [LABEL] for line in output.decode("utf-8").splitlines()
-        ):
-            raise ValueError("managed launchd service must be stopped")
-    elif platform == "linux":
-        if not (paths.service / "run").exists():
-            if (paths.service / "supervise").exists():
-                raise ValueError("unrecognized runit supervision state")
-            return
-        status, output = _supervise(
-            ["/usr/bin/sv", "status", str(paths.service)], home=paths.data
-        )
-        if status != 0 or not output.startswith(b"down:"):
-            raise ValueError("managed runit service must be confirmed down")
-    else:
-        raise ValueError("unsupported platform")
+    from .installed import service_down
+
+    service_down(paths.service, paths.data, platform, _supervise)
 
 
 def publish_file(path: Path, data: bytes, mode: int) -> None:
@@ -534,63 +527,22 @@ def publish_file(path: Path, data: bytes, mode: int) -> None:
             tmp.unlink()
 
 
-def _files(home: Path, platform: str, paths: Layout, python: Path) -> dict[Path, bytes]:
-    import plistlib
-    import shlex
+def _service_files(
+    home: Path, platform: str, paths: Layout, python: Path, final: Path
+) -> dict[Path, bytes]:
+    from .installed import service_files
 
-    cfg = paths.config / ("receive.json" if platform == "darwin" else "worker.json")
-    _private_json(cfg)
-    command = [str(python), "-IBu", "-m", "dispatch_core.cli", "--config", str(cfg)]
-    command += ["receive"] if platform == "darwin" else ["worker", "--serve"]
-    if platform == "darwin":
-        from .launchd import template
-
-        document = plistlib.loads(
-            template(LABEL, python, python, cfg, paths.state / "service.log")
-        )
-        document["ProgramArguments"] = [
-            "/usr/bin/env",
-            "-i",
-            "HOME=" + str(home),
-            "PATH=/usr/bin:/bin",
-            "PYTHONDONTWRITEBYTECODE=1",
-            *command,
-        ]
-        return {
-            paths.service / (LABEL + ".plist"): plistlib.dumps(document, sort_keys=True)
-        }
-    run = (
-        "#!/bin/sh\numask 077\nexec /usr/bin/env -i "
-        + " ".join(
-            shlex.quote(arg)
-            for arg in ["HOME=" + str(home), "PATH=/usr/bin:/bin", *command]
-        )
-        + "\n"
+    return service_files(
+        home,
+        platform,
+        paths.config,
+        paths.data,
+        paths.state,
+        paths.service,
+        python,
+        final,
+        _private_json,
     )
-    service = (
-        str(paths.service)
-        .replace("%", "%%")
-        .replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("$", "\\$")
-        .replace("`", "\\`")
-    )
-    desktop = (
-        '[Desktop Entry]\nType=Application\nName=Dispatch Core\nTerminal=false\nExec=/usr/bin/runsv "'
-        + service
-        + '"\n'
-    )
-    result = {paths.service / "run": run.encode()}
-    tree = home / "service/dispatch-core"
-    desktop_path = paths.config.parent / "autostart/dispatch-core.desktop"
-    if tree.exists() or tree.is_symlink():
-        if not tree.is_symlink() or tree.resolve(strict=True) != paths.service:
-            raise ValueError("unrecognized supervision tree entry")
-        if desktop_path.exists() or desktop_path.is_symlink():
-            raise ValueError("both supervision tree and desktop autostart exist")
-    else:
-        result[desktop_path] = desktop.encode()
-    return result
 
 
 def _existing_manifest(paths: Layout) -> dict[str, object] | None:
@@ -608,10 +560,16 @@ def _existing_manifest(paths: Layout) -> dict[str, object] | None:
 
 
 def _check_managed(
-    files: dict[Path, bytes], previous: dict[str, object] | None
+    files: dict[Path, bytes],
+    previous: dict[str, object] | None,
+    *,
+    allow_additions: bool = False,
 ) -> None:
     old = {} if previous is None else cast(dict[str, str], previous["files"])
-    if previous is not None and set(old) != {str(path) for path in files}:
+    if previous is not None and (
+        not set(old).issubset({str(path) for path in files})
+        or (not allow_additions and set(old) != {str(path) for path in files})
+    ):
         raise ValueError("managed service paths changed")
     for path in files:
         if not path.exists() and not path.is_symlink():
@@ -689,16 +647,22 @@ def _install(
     paths = _prepare_paths(home, platform, xdg)
     previous = _existing_manifest(paths)
     final = stage_environment(paths, wheel, digest, revision, bootstrap)
+    if platform == "darwin" and (paths.config / "headless.json").exists():
+        from .installed import verify_headless_launcher
+
+        verify_headless_launcher(final)
     current = paths.data / "venv"
     target = str(final.relative_to(paths.data))
-    files = _files(home, platform, paths, current / "bin/python")
-    _check_managed(files, previous)
+    files = _service_files(home, platform, paths, current / "bin/python", final)
+    _check_managed(files, previous, allow_additions=True)
     if (
         previous is not None
         and previous["revision"] == revision
         and previous["wheel_sha256"] == digest
         and current.is_symlink()
         and os.readlink(current) == target
+        and set(cast(dict[str, str], previous["files"]))
+        == {str(path) for path in files}
         and all(path.read_bytes() == data for path, data in files.items())
     ):
         return "unchanged"
@@ -837,10 +801,15 @@ def status(
         "wheel_sha256": digest,
     }:
         raise ValueError("installed environment marker differs")
-    files = _files(home, platform, paths, current / "bin/python")
-    _check_managed(files, record)
+    files = _service_files(
+        home, platform, paths, current / "bin/python", paths.data / "versions" / digest
+    )
+    old = cast(dict[str, str], record["files"])
+    _check_managed(files, record, allow_additions=True)
+    pending = set(old) != {str(path) for path in files}
     return {
         "status": "configured",
+        "pending_service_additions": pending,
         "role": record["role"],
         "revision": revision,
         "wheel_sha256": digest,
@@ -859,8 +828,16 @@ def _uninstall(home: Path, platform: str, *, xdg: dict[str, str] | None = None) 
     record = _existing_manifest(paths)
     assert record is not None
     current = paths.data / "venv"
-    files = _files(home, platform, paths, current / "bin/python")
-    _check_managed(files, record)
+    files = _service_files(
+        home,
+        platform,
+        paths,
+        current / "bin/python",
+        paths.data / "versions" / str(record["wheel_sha256"]),
+    )
+    old = cast(dict[str, str], record["files"])
+    _check_managed(files, record, allow_additions=True)
+    files = {path: data for path, data in files.items() if str(path) in old}
     _service_down(paths, platform)
     journals = journal_paths(paths.config)
     old_link = os.readlink(current)
