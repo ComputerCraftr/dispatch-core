@@ -169,7 +169,7 @@ class SetupTests(unittest.TestCase):
             interpreter.chmod(0o700)
             # Expose only the invoking installer package to this private copy.
             pip_package = Path(
-                importlib.metadata.distribution("pip").locate_file("pip")
+                str(importlib.metadata.distribution("pip").locate_file("pip"))
             ).resolve(strict=True)
             (site,) = (local / "lib").glob("python*/site-packages")
             (site / "pip").symlink_to(pip_package, target_is_directory=True)
