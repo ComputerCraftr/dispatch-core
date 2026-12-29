@@ -68,3 +68,26 @@ The supervisor attempts to retire its process group. Interrupted or uncertain
 work remains held; it is not automatically retried. If a user-installed
 launchd job owns a worker, remove the job with `launchctl bootout` and verify
 its process tree has retired before deciding how to recover the claim.
+
+## Private receipt and task intake
+
+Use `python3 -B -m dispatch_core.cli --config /absolute/private/intake.json receive`.
+Stop the listener with SIGTERM. It binds one private IPv4 address and permits
+one pinned peer address and certificate over TLS 1.3. The private JSON object
+uses schema `dispatch-intake-v1` with `local`, `peer`, `port`, absolute
+`openssl`, `certificate`, `key`, `peer_certificate` paths, SHA-256 DER
+`local_pin` and `peer_pin`, and a nonempty `rules` list.
+
+An `enqueue` rule has `kind`, unique `ticket`, `target`, `binding` from
+`cli.target_binding`, and absolute worker `config`. Send exactly the compact
+ASCII JSON array of ticket, target and binding via `transport.transmit`.
+Its SHA-256 is the task ID. Verify the 32-byte HMAC-SHA256 of
+`b"dispatch-enqueued-v1\0" + packet` with the key from `receipt_keys.derive`.
+The acknowledgement records admission only. Replaying the packet cannot
+restart the work. A worker must independently service the queue.
+
+A `replay` rule uses `journal`, `task`, `generation`, `event`, `evidence`
+and `ack_hex` to re-acknowledge a previously consumed packet. It cannot
+authorize a new job. The optional `domain_hex` selects the original key
+derivation domain for dedicated replay listeners. Keep all host settings and
+credentials outside the checkout.

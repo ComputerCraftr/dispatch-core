@@ -28,7 +28,7 @@ jobs:
           python -B -m ruff format --check .
           python -B -m ruff check .
           python -B -m mypy --strict dispatch_core tests
-      - run: python -B -m unittest discover -s tests -v
+      - run: python -B tests/run.py
   verdict:
     name: Required CI verdict
     needs: check

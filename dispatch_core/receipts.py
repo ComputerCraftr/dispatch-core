@@ -15,7 +15,7 @@ def require(db: sqlite3.Connection, task: str, gates: tuple[str, ...]) -> None:
         not db.in_transaction
         or not task
         or not 0 < len(gates) <= 128
-        or any(type(g) != str or not g.strip() or len(g) > 128 for g in gates)
+        or any(type(g) is not str or not g.strip() or len(g) > 128 for g in gates)
         or len(set(gates)) != len(gates)
     ):
         raise ValueError("missing transaction or ambiguous gates")

@@ -2,7 +2,7 @@
 
 A local Python package for handing bounded work to trusted callbacks and
 delivering authenticated results. It includes a worker, a client, a receiver
-and a recoverable notification journal. The package name is provisional.
+and a recoverable notification journal. See the [CLI guide](docs/cli.md).
 
 ## Run the controls
 
@@ -17,7 +17,7 @@ temporary certificates and a loopback listener. It needs no external service.
    `enqueue(task, name, payload)` with an opaque ID and immutable bytes.
    Submitting the same ID with different bytes fails.
 2. Drive `start_once()` from the local supervisor. Several processes can
-   contend for a single physical slot per journal. A callback must bound
+   contend for the configured slots per journal. A callback must bound
    its work, maintain its heartbeat and retire all children before it returns.
    A failed or uncertain execution holds the slot. Explicit retry requires
    proof that the previous process and its descendants have retired.
@@ -38,7 +38,7 @@ list of trusted handlers. A handler verifies the packet and generation,
 commits the effect idempotently and returns a 32-byte ACK. No packet may
 select a command or configure the receiver. See [the round trip](tests/test_roundtrip.py).
 
-Use the SQLite work table defined by the worker. Call `notifications.create`
+Use the SQLite work table defined by the worker. The worker calls `notifications.create`
 in the result transaction and enumerate events again on restart. Serialize
 state changes with BEGIN IMMEDIATE. Persist an attempt before sending a
 notification. Only an authenticated acknowledgement from the intended
