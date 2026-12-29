@@ -30,7 +30,7 @@ class PollerTests(unittest.TestCase):
                     "targets": {
                         "fixture-v1": {
                             "argv": [executable, "-c", "pass"],
-                            "validator": [executable, "-c", "pass", "{output}"],
+                            "validator": [executable, "-c", "print(42)", "{output}"],
                             "cwd": str(self.root),
                             "timeout": 10,
                             "priority": 0,
@@ -100,6 +100,78 @@ class PollerTests(unittest.TestCase):
         self.assertEqual(poller.pending(self.journal), [])
         with self.assertRaises(ValueError):
             poller.remember(self.journal, self.offer)
+
+    @unittest.skipUnless(
+        sys.platform == "linux", "routed jobs require whole-tree proof"
+    )
+    def test_capacity_held_until_verified_ack_and_recovered_after_commit(self) -> None:
+        import hmac
+        import os
+
+        from dispatch_core import database
+
+        offer = self.offer
+        worker = cli.configured_worker(self.worker_config)
+        spool = self.root / "spool"
+        spool.mkdir(mode=0o700)
+        cfg = self.root / "sender.json"
+        cfg.write_bytes(routing.encode({"server_name": "fixture", "spool": str(spool)}))
+        cfg.chmod(0o600)
+        key = os.urandom(32)
+        poller.remember(self.journal, offer)
+        cli.enqueue_routed(
+            self.worker_config, offer.lane, offer.binding, offer.task, offer.parameters
+        )
+        claim = worker.run_once(expected_task=offer.task)
+        assert claim is not None
+        self.assertEqual(worker.result(offer.task)[0], "qualified")
+        self.assertEqual(cli.routed_capacity(self.worker_config), (1, (1, 10, 10)))
+        with database.transaction(self.root / "dispatch.sqlite") as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT route_phase,receipt_key FROM worker_jobs"
+                ).fetchone(),
+                ("reporting_terminal", None),
+            )
+
+        def ack(
+            _peer: object, _context: object, _name: str, _pin: str, packet: bytes
+        ) -> bytes:
+            self.assertEqual(
+                json.loads(packet[len(routing.RESULT) :])["offer"],
+                json.loads(routing.encode_offer(offer)),
+            )
+            return hmac.digest(key, routing.RESULT + packet, "sha256")
+
+        with (
+            patch(
+                "dispatch_core.sender.connection",
+                return_value=("127.0.0.1", 1, None, "f" * 64, key),
+            ),
+            patch(
+                "dispatch_core.sender.transport.transmit",
+                side_effect=OSError("offline"),
+            ) as send,
+        ):
+            self.assertFalse(
+                poller.deliver(cfg, self.journal, offer, worker, "qualified")
+            )
+            self.assertEqual(cli.routed_capacity(self.worker_config), (1, (1, 10, 10)))
+            send.side_effect = ack
+            with (
+                patch("dispatch_core.poller._done", side_effect=InterruptedError),
+                self.assertRaises(InterruptedError),
+            ):
+                poller.deliver(cfg, self.journal, offer, worker, "qualified")
+            self.assertEqual(cli.routed_capacity(self.worker_config), (2, (2, 20, 20)))
+            worker = cli.configured_worker(self.worker_config)
+            self.assertTrue(
+                poller.deliver(cfg, self.journal, offer, worker, "qualified")
+            )
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(poller.pending(self.journal), [])
+            self.assertIsNone(worker.run_once())
+            self.assertEqual(cli.routed_capacity(self.worker_config), (2, (2, 20, 20)))
 
     def test_exact_local_charge_and_conflicting_replay(self) -> None:
         self.assertEqual(

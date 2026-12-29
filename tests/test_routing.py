@@ -103,7 +103,7 @@ class Routes(unittest.TestCase):
             self.claims[routing.parse_offer(result[32:]).task] = result[32:]
         return result[32:]
 
-    def end(self, item: approval.Approval, passed: bool, payload: bytes) -> None:
+    def end(self, item: approval.Approval, passed: bool, payload: bytes) -> str:
         packet = routing.RESULT + routing.encode(
             dict(
                 offer=json.loads(self.claims[item.task]),
@@ -115,6 +115,8 @@ class Routes(unittest.TestCase):
             self.handler(packet),
             hmac.digest(self.key, routing.RESULT + packet, "sha256"),
         )
+
+        return routing.digest(packet)
 
     def test_two_submissions_red_and_green_and_conflicting_replay(self) -> None:
         self.assertFalse(self.request(self.lanes[0]))
@@ -222,8 +224,11 @@ class Routes(unittest.TestCase):
                 self.assertEqual(json.loads(payload)["category"], "execution_timeout")
             else:
                 self.assertEqual(payload, b"passed\n")
-            self.end(item, phase == "qualified", payload)
-            self.end(item, phase == "qualified", payload)
+            self.assertEqual(cli.routed_capacity(config)[0], 0)
+            for _ in range(2):
+                proof = self.end(item, phase == "qualified", payload)
+                worker.acknowledge_delivery(offer.task, phase, payload, proof)
+            self.assertEqual(cli.routed_capacity(config)[0], 1)
             self.assertFalse(self.request(lane))
         with database.transaction(self.journal) as db:
             self.assertEqual(len(notifications.all_items(db)), 2)
