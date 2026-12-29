@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from wake_fixture import consumer_python
+from wake_fixture import copied_consumer
 
 from dispatch_core import approval, database, notifications, routing, setup, wake
 
@@ -61,7 +61,7 @@ class ContinuationTests(unittest.TestCase):
                     "schema": "dispatch-wake-v1",
                     "root": str(self.root),
                     "argv": [
-                        consumer_python(),
+                        copied_consumer(self.root),
                         "-B",
                         "-c",
                         program,

@@ -18,3 +18,16 @@ def consumer_python() -> str:
         ):
             return str(binary)
     raise RuntimeError("no trusted interpreter available for the fixture consumer")
+
+
+def copied_consumer(root: Path) -> str:
+    """Use the selected runtime for consumers importing Dispatch, even on hosted macOS."""
+    import venv
+
+    directory = root / "consumer"
+    venv.EnvBuilder(symlinks=False, with_pip=False).create(directory)
+    binary = directory / "bin" / "python"
+    if binary.is_symlink() or binary.stat().st_uid != os.getuid():
+        raise ValueError("expected a private copy of the active interpreter")
+    binary.chmod(0o700)
+    return str(binary)
