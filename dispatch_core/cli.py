@@ -11,6 +11,7 @@ import os
 import secrets
 import signal
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -18,7 +19,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from . import scratch
 from .fields import arguments, fields, pairs, strings
+from .host_lease import linux_reaper
 from .host_lease.process_group import GroupInterrupted, run_group
 from .worker import MAX_OUTPUT, Budget, Claim, Resources, Worker
 
@@ -118,11 +121,35 @@ def _binding(target: str, value: object) -> str:
     ).hexdigest()
 
 
-def _capture(argv: tuple[str, ...], cwd: Path, deadline: float) -> bytes:
+def _scratch_capable() -> bool:
+    if sys.platform != "linux":
+        return False
+    try:
+        tasks = Path("/proc/self/task")
+        return (
+            not linux_reaper.active()
+            and not linux_reaper.has_children()
+            and len(list(tasks.iterdir())) == 1
+        )
+    except OSError:
+        return False
+
+
+def _capture(
+    argv: tuple[str, ...],
+    cwd: Path,
+    deadline: float,
+    directory: Path | None,
+    retired: list[bool],
+    started: list[bool],
+) -> bytes:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("target timeout")
-    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+    with (
+        tempfile.TemporaryFile(dir=directory) as output,
+        tempfile.TemporaryFile(dir=directory) as errors,
+    ):
 
         def check() -> None:
             if _service_stop.is_set():
@@ -133,15 +160,31 @@ def _capture(argv: tuple[str, ...], cwd: Path, deadline: float) -> bytes:
             ):
                 raise ValueError("output exceeds limit")
 
+        started.append(True)
         code = run_group(
             argv,
             cwd=cwd,
+            env=(
+                {
+                    **os.environ,
+                    "TMPDIR": str(directory),
+                    "TMP": str(directory),
+                    "TEMP": str(directory),
+                }
+                if directory is not None
+                else None
+            ),
+            on_tree_retired=(lambda: retired.append(True))
+            if directory is not None
+            else None,
             timeout=remaining,
             check=check,
             stdout=output.fileno(),
             stderr=errors.fileno(),
         )
         check()
+        if directory is not None and len(retired) != len(started):
+            raise RuntimeError("whole-tree retirement was not established")
         if code != 0:
             raise ValueError(f"supervised command failed: {code}")
         output.seek(0)
@@ -151,22 +194,49 @@ def _capture(argv: tuple[str, ...], cwd: Path, deadline: float) -> bytes:
 def _callback(
     policy: dict[str, Any], root: Path, expected: bytes
 ) -> Callable[[bytes, Claim], bytes]:
-    def execute(payload: bytes, _claim: Claim) -> bytes:
+    def execute(payload: bytes, claim: Claim) -> bytes:
         if payload != expected:
             raise ValueError("queued target binding differs")
-        deadline = time.monotonic() + policy["timeout"]
-        output = _capture(policy["argv"], Path(policy["cwd"]), deadline)
-        with tempfile.TemporaryDirectory(prefix="dispatch-output-", dir=root) as temp:
-            source = Path(temp) / "output"
-            source.write_bytes(output)
+        own = _scratch_capable()
+        fallback: tempfile.TemporaryDirectory[str] | None = None
+        record: Path | None = None
+        if own:
+            directory, record = scratch.create(root, claim, Path(policy["cwd"]))
+        else:
+            fallback = tempfile.TemporaryDirectory(prefix="dispatch-output-", dir=root)
+            directory = Path(fallback.name)
+        retired: list[bool] = []
+        started: list[bool] = []
+        capture_dir = directory if own else None
+        try:
+            deadline = time.monotonic() + policy["timeout"]
+            output = _capture(
+                policy["argv"],
+                Path(policy["cwd"]),
+                deadline,
+                capture_dir,
+                retired,
+                started,
+            )
+            fd, name = tempfile.mkstemp(prefix="output-", dir=directory)
+            source = Path(name)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(output)
             validator = tuple(
                 str(source) if value == "{output}" else value
                 for value in policy["validator"]
             )
-            receipt = _capture(validator, Path(policy["cwd"]), deadline)
-        if not receipt or len(receipt) > MAX_OUTPUT:
-            raise ValueError("validator produced no bounded receipt")
-        return receipt
+            receipt = _capture(
+                validator, Path(policy["cwd"]), deadline, capture_dir, retired, started
+            )
+            if not receipt or len(receipt) > MAX_OUTPUT:
+                raise ValueError("validator produced no bounded receipt")
+            return receipt
+        finally:
+            if fallback is not None:
+                fallback.cleanup()
+            elif record is not None and started and len(retired) == len(started):
+                scratch.retire(root, claim, directory, record)
 
     return execute
 

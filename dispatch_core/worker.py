@@ -330,6 +330,25 @@ class Worker:
         thread.start()
         return claim, thread
 
+    @contextmanager
+    def retirement_fence(self, claim: Claim) -> Generator[None, None, None]:
+        """Hold the transaction while checking the exact dead-owner claim."""
+        if type(claim.pid) is not int or claim.pid <= 1:
+            raise ValueError("invalid owner PID")
+        with self._db() as db:
+            self._fenced(db, claim)
+            if _start(1) != claim.boot:
+                raise ValueError("boot identity changed; ownership uncertain")
+            try:
+                os.kill(claim.pid, 0)
+            except ProcessLookupError:
+                pass
+            except PermissionError as error:
+                raise ValueError("owner state unknown") from error
+            else:
+                raise ValueError("owner remains live or identity is uncertain")
+            yield
+
     def retry(self, claim: Claim, *, verify_retired: Callable[[Claim], bool]) -> None:
         if verify_retired(claim) is not True:
             raise ValueError("retirement not verified")
