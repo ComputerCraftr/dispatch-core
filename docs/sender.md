@@ -1,0 +1,3 @@
+# Sending a worker result
+
+`python -B -m dispatch_core.sender --config /private/intake.json --task TASK --generation GENERATION --root /private/worker-root --spool /private/spool --name SERVERNAME` sends the current qualified, digest-checked worker result over pinned mutual TLS. The supplied generation is the receiver's opaque ticket generation; it is independent of the local worker generation. The existing private intake configuration supplies the local certificate and key, peer certificate and pin, peer address and port. The spool must be an existing private directory. Delivery and acknowledgement use the durable outbox; transport failure leaves the packet available for retry. Provision the peer and ticket authorization independently.

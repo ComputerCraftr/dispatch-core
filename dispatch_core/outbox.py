@@ -110,6 +110,29 @@ def acknowledge(
         os.fsync(directory)
 
 
+def completed(
+    root: Path, identity: str, packet: bytes, expected: Callable[[bytes], bytes]
+) -> bool:
+    """Verify a committed ACK belongs to this exact packet before resuming."""
+    path, marker = _paths(root, identity)
+    if hashlib.sha256(packet).hexdigest() != identity:
+        raise ValueError("packet identity mismatch")
+    with _locked(root):
+        pending, record = _read(path), _read(marker)
+        if record is None:
+            return False
+        proof = (
+            hashlib.sha256(packet).digest() + hashlib.sha256(expected(packet)).digest()
+        )
+        if not hmac.compare_digest(record, proof) or (
+            pending is not None and pending != packet
+        ):
+            raise ValueError("conflicting ACK evidence")
+    if pending is not None:
+        acknowledge(root, identity, expected, expected(packet))
+    return True
+
+
 def push(
     root: Path,
     identity: str,
