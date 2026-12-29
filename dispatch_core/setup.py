@@ -860,8 +860,13 @@ def install(
     *,
     bootstrap: Path,
     xdg: dict[str, str] | None = None,
+    agent_profile: Path | None = None,
 ) -> str:
     """Install a stopped service under the local installer lock."""
+    if agent_profile is not None:
+        from .setup_profile import validate_profile
+
+        validate_profile(agent_profile)
     overrides = (
         {}
         if xdg is None or platform != "linux"
@@ -902,6 +907,7 @@ def main() -> None:
     create.add_argument("--wheel", type=Path, required=True)
     create.add_argument("--sha256", required=True)
     create.add_argument("--revision", required=True)
+    create.add_argument("--agent-profile", type=Path)
     sub.add_parser("status")
     sub.add_parser("uninstall")
     args = parser.parse_args()
@@ -921,6 +927,7 @@ def main() -> None:
             args.revision,
             bootstrap=Path(sys.executable),
             xdg=xdg,
+            agent_profile=args.agent_profile,
         )
     elif args.action == "uninstall":
         value = uninstall(home, platform, xdg=xdg)
