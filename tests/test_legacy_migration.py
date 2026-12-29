@@ -125,7 +125,7 @@ class LegacyMigrationTests(unittest.TestCase):
         fresh = dict(old)
         fresh.pop("executor")
         fresh["revision"] = 2
-        policy = {
+        policy: dict[str, Any] = {
             "peer": self.peer,
             "previous_package": self.report["package"],
             "package": "1" * 64,
