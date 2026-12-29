@@ -9,6 +9,7 @@ an independently verified retirement; queued work does not expire.
 from __future__ import annotations
 
 import base64
+import fcntl
 import json
 import os
 import re
@@ -382,7 +383,7 @@ class Worker:
             r"[a-f0-9]{64}", retirement_digest
         ):
             raise ValueError("invalid retirement identity")
-        with self.retirement_fence(claim) as db:
+        with self.retirement_guard(claim):
             records = self.root / "scratch-records"
             receipt = records / (claim.nonce + ".retired")
             info = receipt.lstat()
@@ -399,11 +400,12 @@ class Worker:
                 or verify_timeout(claim) is not True
             ):
                 raise ValueError("timeout retirement not verified")
-            self._store_failure(
-                db,
-                claim,
-                RetiredFailure("execution_timeout", retirement_digest.encode()),
-            )
+            with self.retirement_fence(claim) as db:
+                self._store_failure(
+                    db,
+                    claim,
+                    RetiredFailure("execution_timeout", retirement_digest.encode()),
+                )
 
     def held_claim(self, task: str) -> Claim | None:
         """Return an exact still-running generation without changing it."""
@@ -468,22 +470,22 @@ class Worker:
             return
         if row is None or (row[1], *row[3:]) != exact:
             raise ValueError("expiry claim or routed payload changed")
-        self.verify_dead_owner(claim)
-        scratch.verify_tree_retired(self.root, claim)
-        with self.retirement_fence(claim) as db:
-            row = db.execute(
-                "SELECT callback,input FROM worker_jobs WHERE id=?", (claim.task,)
-            ).fetchone()
-            if row != (offer.binding, expected_payload):
-                raise ValueError("routed payload changed")
-            db.execute(
-                "UPDATE work SET phase='expired',evidence=? WHERE id=?",
-                (evidence, claim.task),
-            )
-            db.execute(
-                "UPDATE worker_jobs SET route_phase='released',receipt_key=? WHERE id=?",
-                (evidence, claim.task),
-            )
+        with self.retirement_guard(claim):
+            scratch.verify_tree_retired(self.root, claim)
+            with self.retirement_fence(claim) as db:
+                row = db.execute(
+                    "SELECT callback,input FROM worker_jobs WHERE id=?", (claim.task,)
+                ).fetchone()
+                if row != (offer.binding, expected_payload):
+                    raise ValueError("routed payload changed")
+                db.execute(
+                    "UPDATE work SET phase='expired',evidence=? WHERE id=?",
+                    (evidence, claim.task),
+                )
+                db.execute(
+                    "UPDATE worker_jobs SET route_phase='released',receipt_key=? WHERE id=?",
+                    (evidence, claim.task),
+                )
 
     def retire_queued_expiry(
         self, *, config: Path, offer: object, acknowledgement: bytes
@@ -561,6 +563,32 @@ class Worker:
         return claim, thread
 
     @contextmanager
+    def retirement_guard(self, claim: Claim) -> Generator[bool]:
+        """Serialize recovery only. Never hold a SQLite writer during cleanup."""
+        fd = os.open(
+            self.root / "retirement.lock",
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+        )
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_uid != os.getuid()
+                or info.st_mode & 0o077
+            ):
+                raise ValueError("unsafe retirement lock")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.retirement_fence(claim) as db:
+                row = db.execute(
+                    "SELECT route_phase FROM worker_jobs WHERE id=?", (claim.task,)
+                ).fetchone()
+            yield row != (None,)
+        finally:
+            os.close(fd)
+
+    @contextmanager
     def retirement_fence(self, claim: Claim) -> Generator[sqlite3.Connection]:
         """Keep the exact dead-owner generation stable during retirement."""
         self.verify_dead_owner(claim)
@@ -582,25 +610,21 @@ class Worker:
         raise ValueError("owner remains live or identity is uncertain")
 
     def retry(self, claim: Claim, *, verify_retired: Callable[[Claim], bool]) -> None:
-        """Fence a dead claim through verification and requeue in one transaction.
-
-        The independent verifier must not reenter this journal.
-        """
-        with self.retirement_fence(claim) as db:
-            if db.execute(
-                "SELECT route_phase FROM worker_jobs WHERE id=?", (claim.task,)
-            ).fetchone() != (None,):
+        """Check the dead generation before and after external verification."""
+        with self.retirement_guard(claim) as routed:
+            if routed:
                 raise ValueError("a routed generation must not be retried")
             if verify_retired(claim) is not True:
                 raise ValueError("retirement not verified")
-            db.execute(
-                "UPDATE work SET phase='queued',generation=NULL,evidence=NULL WHERE id=?",
-                (claim.task,),
-            )
-            db.execute(
-                "UPDATE worker_jobs SET nonce=NULL,pid=NULL,heartbeat=NULL,owner_start=NULL,owner_boot=NULL,output=NULL WHERE id=?",
-                (claim.task,),
-            )
+            with self.retirement_fence(claim) as db:
+                db.execute(
+                    "UPDATE work SET phase='queued',generation=NULL,evidence=NULL WHERE id=?",
+                    (claim.task,),
+                )
+                db.execute(
+                    "UPDATE worker_jobs SET nonce=NULL,pid=NULL,heartbeat=NULL,owner_start=NULL,owner_boot=NULL,output=NULL WHERE id=?",
+                    (claim.task,),
+                )
 
     def result(self, task: str) -> tuple[str, bytes | None]:
         """Read the current accepted receipt, including legacy qualified output."""

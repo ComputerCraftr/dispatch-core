@@ -305,7 +305,11 @@ class WorkerTests(unittest.TestCase):
         ):
             restarted.retry(old, verify_retired=lambda _: True)
         self.assertEqual(restarted.result("first"), ("running", None))
-        restarted.retry(old, verify_retired=lambda _: True)
+
+        def verify_without_writer(_: Claim) -> bool:
+            return restarted.result("first") == ("running", None)
+
+        restarted.retry(old, verify_retired=verify_without_writer)
         (self.root / "release").touch()
         started = restarted.start_once()
         assert started is not None

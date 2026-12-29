@@ -306,7 +306,7 @@ def sweep_verified(
                 cast(str, fields["boot"]),
             )
             if verify is None:
-                with worker.retirement_fence(claim):
+                with worker.retirement_guard(claim):
                     _resume(worker, claim, Path(path), record)
             else:
                 retry_retired(worker, claim, Path(path), record, verify)
