@@ -9,17 +9,20 @@ import importlib
 import json
 import os
 import secrets
+import signal
 import stat
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .host_lease.process_group import run_group
+from .host_lease.process_group import GroupInterrupted, run_group
 from .worker import MAX_OUTPUT, Budget, Claim, Resources, Worker
 
 MAX_CONFIG = 1_048_576
+_service_stop = threading.Event()
 
 
 def _object(value: object, keys: set[str]) -> dict[str, Any]:
@@ -150,6 +153,8 @@ def _capture(argv: tuple[str, ...], cwd: Path, deadline: float) -> bytes:
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
 
         def check() -> None:
+            if _service_stop.is_set():
+                raise InterruptedError("worker stop requested")
             if any(
                 os.fstat(stream.fileno()).st_size > MAX_OUTPUT
                 for stream in (output, errors)
@@ -270,6 +275,31 @@ def enqueue_bound(
     return task
 
 
+def serve_worker(config_path: Path, *, idle_seconds: float = 0.25) -> None:
+    """Run a main-thread worker until TERM/INT, retaining uncertain claims."""
+    if not 0 < idle_seconds <= 5:
+        raise ValueError("invalid idle interval")
+    _service_stop.clear()
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+
+    def stop(_signum: int, _frame: object) -> None:
+        _service_stop.set()
+
+    try:
+        for sig in previous:
+            signal.signal(sig, stop)
+        worker = configured_worker(config_path)
+        while not _service_stop.is_set():
+            if worker.run_once() is None:
+                _service_stop.wait(idle_seconds)
+    except GroupInterrupted:
+        _service_stop.set()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        _service_stop.clear()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -280,7 +310,9 @@ def main() -> None:
     status = sub.add_parser("status")
     status.add_argument("task")
     worker = sub.add_parser("worker")
-    worker.add_argument("--once", action="store_true", required=True)
+    modes = worker.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--once", action="store_true")
+    modes.add_argument("--serve", action="store_true")
     sub.add_parser("receive")
     args = parser.parse_args()
     if args.action == "submit":
@@ -301,8 +333,11 @@ def main() -> None:
             )
         )
     elif args.action == "worker":
-        claim = configured_worker(args.config).run_once()
-        print(json.dumps({"task": claim.task if claim else None}))
+        if args.serve:
+            serve_worker(args.config)
+        else:
+            claim = configured_worker(args.config).run_once()
+            print(json.dumps({"task": claim.task if claim else None}))
     else:
         receiver = importlib.import_module(f"{__package__}.receiver")
         receiver.serve(args.config)
