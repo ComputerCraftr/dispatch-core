@@ -1,0 +1,341 @@
+# SPDX-License-Identifier: BSD-3-Clause
+"""Local-only checks of owner paths and pinned wheel policy."""
+
+import hashlib
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+from dispatch_core.setup import (
+    held_journals,
+    install,
+    journal_paths,
+    layout,
+    private_directory,
+    status,
+    uninstall,
+    verify_wheel,
+)
+
+
+class SetupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+
+    def test_documented_paths_and_private_creation(self) -> None:
+        linux = layout(self.home, "linux")
+        self.assertEqual(linux.data, self.home / ".local/share/dispatch-core")
+        self.assertEqual(linux.config, self.home / ".config/dispatch-core")
+        self.assertEqual(
+            linux.service, self.home / ".local/state/dispatch-core/service"
+        )
+        mac = layout(self.home, "darwin")
+        self.assertEqual(
+            mac.data, self.home / "Library/Application Support/dispatch-core"
+        )
+        for path in (linux.data, linux.config, linux.service, mac.data):
+            private_directory(path, self.home)
+            private_directory(path, self.home)
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+        with self.assertRaises(ValueError):
+            layout(self.home, "unknown")
+
+    def test_safe_absolute_xdg_overrides(self) -> None:
+        base = self.home / "xdg"
+        base.mkdir(mode=0o700)
+        chosen = layout(
+            self.home,
+            "linux",
+            xdg={
+                "XDG_DATA_HOME": str(base),
+                "XDG_CONFIG_HOME": str(base),
+                "XDG_STATE_HOME": str(base),
+            },
+        )
+        self.assertEqual(chosen.data, base / "dispatch-core")
+        self.assertEqual(chosen.service, base / "dispatch-core/service")
+        with self.assertRaises((ValueError, FileNotFoundError)):
+            layout(self.home, "linux", xdg={"XDG_DATA_HOME": "relative"})
+        base.chmod(0o777)
+        with self.assertRaises(ValueError):
+            layout(self.home, "linux", xdg={"XDG_DATA_HOME": str(base)})
+
+    def test_symlink_and_untrusted_directory_rejected(self) -> None:
+        (self.home / "link").symlink_to(self.home)
+        with self.assertRaises(ValueError):
+            private_directory(self.home / "link/new", self.home)
+        shared = self.home / "shared"
+        shared.mkdir(mode=0o700)
+        shared.chmod(0o777)
+        with self.assertRaises(ValueError):
+            private_directory(shared / "new", self.home)
+
+    def test_all_role_journals_are_locked_and_uncertain_work_refused(self) -> None:
+        config = self.home / "config"
+        config.mkdir(mode=0o700)
+        queue = self.home / "queue"
+        queue.mkdir(mode=0o700)
+        journal = queue / "dispatch.sqlite"
+        db = sqlite3.connect(journal)
+        db.execute("CREATE TABLE work (phase TEXT)")
+        db.execute("CREATE TABLE notifications (state TEXT)")
+        db.execute("INSERT INTO work VALUES ('qualified')")
+        db.commit()
+        db.close()
+        worker = config / "worker.json"
+        worker.write_text(
+            json.dumps(
+                {
+                    "schema": "dispatch-config-v1",
+                    "root": str(queue),
+                    "budget": {"max_jobs": 1, "cpu": 1, "memory": 1, "disk": 1},
+                    "targets": {
+                        "fixture": {
+                            "argv": ["/usr/bin/true"],
+                            "validator": ["/usr/bin/true", "{output}"],
+                            "cwd": str(queue),
+                            "timeout": 10,
+                            "priority": 0,
+                            "resources": {
+                                "cpu": 1,
+                                "memory": 1,
+                                "disk": 1,
+                                "exclusive": [],
+                            },
+                        }
+                    },
+                }
+            )
+        )
+        worker.chmod(0o600)
+        receiver = config / "receive.json"
+        receiver.write_text(
+            json.dumps(
+                {
+                    "schema": "dispatch-intake-v1",
+                    "rules": [
+                        {"kind": "completion", "journal": str(journal)},
+                        {"kind": "enqueue", "config": str(worker)},
+                    ],
+                }
+            )
+        )
+        receiver.chmod(0o600)
+        paths = journal_paths(config)
+        self.assertEqual(paths, (journal,))
+        with held_journals(paths):
+            other = sqlite3.connect(journal, timeout=0, isolation_level=None)
+            try:
+                with self.assertRaises(sqlite3.OperationalError):
+                    other.execute("BEGIN IMMEDIATE")
+            finally:
+                other.close()
+        db = sqlite3.connect(journal)
+        db.execute("INSERT INTO notifications VALUES ('attempted')")
+        db.commit()
+        db.close()
+        with self.assertRaises(ValueError), held_journals(paths):
+            self.fail("uncertain notification admitted")
+        receiver.write_text(
+            json.dumps({"schema": "dispatch-intake-v1", "rules": [{"kind": "replay"}]})
+        )
+        with self.assertRaises((TypeError, ValueError)):
+            journal_paths(config)
+
+    def test_real_offline_install_idempotence_and_preserved_journal(self) -> None:
+        import base64
+        import csv
+        import io
+        import sys
+        from unittest.mock import patch
+
+        source = Path(__file__).resolve().parents[1]
+        wheel = self.home / "dispatch_core-0.1-py3-none-any.whl"
+        records: list[tuple[str, str, str]] = []
+        with zipfile.ZipFile(wheel, "w") as archive:
+
+            def add(name: str, data: bytes) -> None:
+                archive.writestr(name, data)
+                digest = (
+                    base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+                    .rstrip(b"=")
+                    .decode()
+                )
+                records.append((name, "sha256=" + digest, str(len(data))))
+
+            for path in sorted((source / "dispatch_core").rglob("*.py")):
+                add(path.relative_to(source).as_posix(), path.read_bytes())
+            add(
+                "dispatch_core-0.1.dist-info/METADATA",
+                b"Metadata-Version: 2.1\nName: dispatch-core\nVersion: 0.1\n",
+            )
+            add(
+                "dispatch_core-0.1.dist-info/WHEEL",
+                b"Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+            )
+            records.append(("dispatch_core-0.1.dist-info/RECORD", "", ""))
+            text = io.StringIO(newline="")
+            csv.writer(text, lineterminator="\n").writerows(records)
+            archive.writestr("dispatch_core-0.1.dist-info/RECORD", text.getvalue())
+        digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+        paths = layout(self.home, "linux")
+        private_directory(paths.config, self.home)
+        queue = self.home / "queue"
+        queue.mkdir(mode=0o700)
+        journal = queue / "dispatch.sqlite"
+        db = sqlite3.connect(journal)
+        db.execute("CREATE TABLE work (phase TEXT)")
+        db.execute("INSERT INTO work VALUES ('qualified')")
+        db.commit()
+        db.close()
+        config = paths.config / "worker.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "schema": "dispatch-config-v1",
+                    "root": str(queue),
+                    "budget": {"max_jobs": 1, "cpu": 1, "memory": 1, "disk": 1},
+                    "targets": {
+                        "fixture": {
+                            "argv": ["/usr/bin/true"],
+                            "validator": ["/usr/bin/true", "{output}"],
+                            "cwd": str(queue),
+                            "timeout": 10,
+                            "priority": 0,
+                            "resources": {
+                                "cpu": 1,
+                                "memory": 1,
+                                "disk": 1,
+                                "exclusive": [],
+                            },
+                        }
+                    },
+                }
+            )
+        )
+        config.chmod(0o600)
+        with patch("dispatch_core.setup._service_down"):
+            self.assertEqual(
+                install(
+                    self.home,
+                    "linux",
+                    wheel,
+                    digest,
+                    "a" * 40,
+                    bootstrap=Path(sys.executable),
+                ),
+                "installed",
+            )
+            self.assertEqual(status(self.home, "linux")["status"], "configured")
+            self.assertEqual(
+                install(
+                    self.home,
+                    "linux",
+                    wheel,
+                    digest,
+                    "a" * 40,
+                    bootstrap=Path(sys.executable),
+                ),
+                "unchanged",
+            )
+            old_link = os.readlink(paths.data / "venv")
+            old_marker = (paths.state / "installation.json").read_bytes()
+            second_dir = self.home / "second"
+            second_dir.mkdir()
+            second_wheel = second_dir / wheel.name
+            second_wheel.write_bytes(wheel.read_bytes())
+            with zipfile.ZipFile(second_wheel, "a") as archive:
+                archive.comment = b"distinct pinned version"
+            second_digest = hashlib.sha256(second_wheel.read_bytes()).hexdigest()
+            with sqlite3.connect(journal) as connection:
+                connection.execute("INSERT INTO work VALUES ('running')")
+            with self.assertRaises(ValueError):
+                install(
+                    self.home,
+                    "linux",
+                    second_wheel,
+                    second_digest,
+                    "b" * 40,
+                    bootstrap=Path(sys.executable),
+                )
+            self.assertEqual(os.readlink(paths.data / "venv"), old_link)
+            self.assertEqual(
+                (paths.state / "installation.json").read_bytes(), old_marker
+            )
+            with sqlite3.connect(journal) as connection:
+                connection.execute("DELETE FROM work WHERE phase = 'running'")
+            import dispatch_core.setup as setup_module
+
+            original_atomic = setup_module._atomic
+            failed = False
+
+            def fail_once(path: Path, data: bytes, mode: int) -> None:
+                nonlocal failed
+                if path.name == "installation.json" and not failed:
+                    failed = True
+                    raise OSError("injected failure")
+                original_atomic(path, data, mode)
+
+            with (
+                patch("dispatch_core.setup._atomic", side_effect=fail_once),
+                self.assertRaises(OSError),
+            ):
+                install(
+                    self.home,
+                    "linux",
+                    second_wheel,
+                    second_digest,
+                    "b" * 40,
+                    bootstrap=Path(sys.executable),
+                )
+            self.assertEqual(os.readlink(paths.data / "venv"), old_link)
+            self.assertEqual(
+                (paths.state / "installation.json").read_bytes(), old_marker
+            )
+            self.assertEqual(status(self.home, "linux")["status"], "configured")
+            self.assertEqual(uninstall(self.home, "linux"), "uninstalled")
+            self.assertEqual(uninstall(self.home, "linux"), "absent")
+        self.assertTrue(journal.is_file())
+        self.assertTrue(config.is_file())
+        self.assertTrue((paths.data / "versions" / digest).is_dir())
+
+    def test_installer_lock_excludes_second_owner(self) -> None:
+        from dispatch_core.setup import _installation_lock
+
+        paths = layout(self.home, "linux")
+        private_directory(paths.state, self.home)
+        with (
+            _installation_lock(paths.state),
+            self.assertRaises(BlockingIOError),
+            _installation_lock(paths.state),
+        ):
+            self.fail("second installer acquired lock")
+        with _installation_lock(paths.state):
+            pass
+
+    def test_exact_wheel_pin_and_runtime_dependency_guard(self) -> None:
+        path = self.home / "sample.whl"
+        with zipfile.ZipFile(path, "w") as wheel:
+            wheel.writestr("dispatch_core/cli.py", "")
+            wheel.writestr("dispatch_core/host_lease/process_group.py", "")
+            wheel.writestr(
+                "dispatch_core-0.1.dist-info/METADATA", "Name: dispatch-core\n"
+            )
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertEqual(verify_wheel(path, digest), digest)
+        with self.assertRaises(ValueError):
+            verify_wheel(path, "f" * 64)
+        path.chmod(0o666)
+        with self.assertRaises(ValueError):
+            verify_wheel(path, digest)
+        path.chmod(0o600)
+        with zipfile.ZipFile(path, "a") as wheel:
+            wheel.writestr("dispatch_core-0.1.dist-info/other.pyc", b"bad")
+        with self.assertRaises(ValueError):
+            verify_wheel(path, hashlib.sha256(path.read_bytes()).hexdigest())
