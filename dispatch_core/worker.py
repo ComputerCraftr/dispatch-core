@@ -297,6 +297,18 @@ class Worker:
             if not receipts.accept(db, claim.task, claim.nonce, "result", output):
                 raise ValueError("required result gate is incomplete")
 
+    def run_once(self) -> Claim | None:
+        """Execute one callback on this thread for main-thread supervisors."""
+        claimed = self._claim()
+        if claimed is None:
+            return None
+        claim, name, payload = claimed
+        result = self.callbacks[name](payload, claim)
+        if type(result) is not bytes or not 0 < len(result) <= MAX_OUTPUT:
+            raise ValueError("invalid response; claim remains held")
+        self._finish(claim, result)
+        return claim
+
     def start_once(self) -> tuple[Claim, threading.Thread] | None:
         claimed = self._claim()
         if claimed is None:
