@@ -305,7 +305,13 @@ path. Keep the policy private and remove the receiver approval to revoke it.
 
 The sender uses only `project`, `base`, `source` and `repository`. The receiver uses `project`, `base`, `source`, `pin`, `generation`,
 `repository` and `paths`. Use a single-head Git v2 bundle with the exact base
-as prerequisite, at most 256 KiB. Use the installed interpreter, an existing
+as prerequisite, at most 256 KiB. List each executable text file by its
+exact path. A directory prefix only grants review of ordinary non-executable
+text. The verifier checks every intermediate change. Executable modes remain
+in the Git bundle, which is stored as private data. This rule does not apply
+to job attachments.
+
+Use the installed interpreter, an existing
 private connection configuration and a private spool directory.
 
 ```sh

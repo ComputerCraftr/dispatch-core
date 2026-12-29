@@ -58,7 +58,10 @@ class ReviewTests(unittest.TestCase):
         git("commit", "-q", "--allow-empty", "-m", "base")
         base = git("rev-parse", "HEAD")
         (repo / "sample.py").write_text("raise RuntimeError('never execute')\n")
-        git("add", "sample.py")
+        (repo / "deploy").mkdir()
+        (repo / "deploy/run").write_text("#!/bin/sh\nexit 99\n")
+        git("add", "sample.py", "deploy/run")
+        git("update-index", "--chmod=+x", "deploy/run")
         git("commit", "-qm", "candidate")
         source = git("rev-parse", "HEAD")
         self.tree = git("rev-parse", "HEAD^{tree}")
@@ -79,7 +82,7 @@ class ReviewTests(unittest.TestCase):
                     "source": source,
                     "base": base,
                     "pin": base,
-                    "paths": ["sample.py"],
+                    "paths": ["sample.py", "deploy/run"],
                     "generation": 1,
                 }
             )
@@ -103,6 +106,9 @@ class ReviewTests(unittest.TestCase):
                 handle(packet)
         with self.assertRaises(ValueError):
             self.policy.packet(self.tree, b"x" * (LIMIT + 1))
+        for paths in (("sample.py",), ("sample.py", "deploy/")):
+            with self.assertRaises(ValueError):
+                replace(self.policy, paths=paths).check(self.packet, self.root)
         self.auth.write_bytes(
             self.auth.read_bytes().replace(b"test/project", b"x/project")
         )
