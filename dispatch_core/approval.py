@@ -205,7 +205,9 @@ def main() -> None:
     for path in sorted(folder.glob("*.json")):
         try:
             policy = setup.private_json(path)
-            if time.time() < int(str(policy["admit_by"])):
+            if policy.get("auto_submit") is True and time.time() < int(
+                str(policy["admit_by"])
+            ):
                 print(approved(config, path, submit=True).task, flush=True)
         except (KeyError, OSError, ValueError, TypeError, RuntimeError):
             failures.append(path.name)

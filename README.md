@@ -69,3 +69,34 @@ from ComputerCraftr/verified-tooling at da7923f9d58fb6a3d7f59fe4dd5491c8f42b3987
 The worker and sender adapt the paired private POSIX deployment to opaque
 tasks. Source selection, execution validation, policy, process management
 and agent authorization belong in consuming adapters.
+
+### Persistent authenticated work discovery
+
+Install a pinned wheel using `python -IB -m dispatch_core.setup install` with
+the wheel, digest and revision options. Stop existing services only after
+checking their journals. The installed `bin/dispatch` starts the final version's
+isolated interpreter. A private `poller.json` selects outbound polling instead
+of the ordinary Linux worker. It adds `server_name`, `spool`, `worker_config`,
+`lanes`, `max_processes`, `poll_seconds` and `max_backoff_seconds` to the
+sender settings. Keep the local worker's fixed command and validator in
+`worker.json`. They receive the approved parameters in a private file named by
+`DISPATCH_PARAMETERS_FILE` and must authenticate their actual source and
+enforce resource limits. Only the validated result may qualify.
+
+On the receiver, add an intake rule with kind `routes`, an absolute journal
+and versioned lane names ending in `-v1`. A private `headless.json` with
+`root` (the journal directory), `executable` and `executable_sha256` opts into
+the installed receipt consumer. Use a dedicated private root and provision
+the fixed executable before enabling wake. The owner submits with
+`dispatch --config /absolute/path/headless.json route --task <task-sha256>`.
+The private `approved/<task-sha256>.json` must match the
+[submission contract](tests/test_routing.py). Only explicit `auto_submit: true`
+enables submission by the directory watcher. Use a fresh random ticket for
+each new submission and retain the policy unchanged through acceptance.
+
+The worker advertises capacity, identity and local bindings over pinned
+mutual TLS without a ticket. The journal assigns a fitting job in FIFO order.
+A lost response redelivers the same claim. Only independently verified
+retirement permits reassignment. A failed result stays failed after its
+notification. The owner ledger records the receipt before acknowledging the
+event. Neither status authorizes a repository change.
