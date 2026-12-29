@@ -456,61 +456,64 @@ class LegacyMigrationTests(unittest.TestCase):
                     config, self.lane, legacy_binding=self.binding
                 )
 
-    def test_installed_mtls_source_migration_and_retry(self) -> None:
-        if os.environ.get("DISPATCH_TEST_INSTALLED_MIGRATION") != "1":
-            with tempfile.TemporaryDirectory() as temp:
-                root = Path(temp).resolve()
-                environment = root / "venv"
-                venv.EnvBuilder(with_pip=False).create(environment)
-                python = environment / "bin/python"
-                site = Path(
-                    subprocess.check_output(
-                        [
-                            str(python),
-                            "-IB",
-                            "-c",
-                            "import sysconfig; print(sysconfig.get_path('purelib'))",
-                        ],
-                        text=True,
-                    ).strip()
-                )
-                source = Path(__file__).resolve().parents[1]
-                for package in ("dispatch_core", "verified_tooling"):
-                    files = (
-                        subprocess.check_output(
-                            ["git", "ls-files", "-z", "--", "*.py"],
-                            cwd=source / package,
-                            timeout=10,
-                        )
-                        .decode()
-                        .split("\0")
-                    )
-                    for name in files[:-1]:
-                        staged_module = site / package / name
-                        staged_module.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copyfile(source / package / name, staged_module)
-                for name in ("test_legacy_migration.py", "test_roundtrip.py"):
-                    shutil.copyfile(source / "tests" / name, site / name)
-                env = {
-                    "PATH": os.environ["PATH"],
-                    "HOME": str(root),
-                    "DISPATCH_TEST_INSTALLED_MIGRATION": "1",
-                }
-                process = subprocess.run(
+    def _run_isolated_migration(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            environment = root / "venv"
+            venv.EnvBuilder(with_pip=False).create(environment)
+            python = environment / "bin/python"
+            site = Path(
+                subprocess.check_output(
                     [
                         str(python),
                         "-IB",
-                        "-m",
-                        "unittest",
-                        "test_legacy_migration.LegacyMigrationTests.test_installed_mtls_source_migration_and_retry",
+                        "-c",
+                        "import sysconfig; print(sysconfig.get_path('purelib'))",
                     ],
-                    env=env,
                     text=True,
-                    capture_output=True,
-                    timeout=60,
-                    check=False,
+                ).strip()
+            )
+            source = Path(__file__).resolve().parents[1]
+            for package in ("dispatch_core", "verified_tooling"):
+                files = (
+                    subprocess.check_output(
+                        ["git", "ls-files", "-z", "--", "*.py"],
+                        cwd=source / package,
+                        timeout=10,
+                    )
+                    .decode()
+                    .split("\0")
                 )
-                self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+                for name in files[:-1]:
+                    staged_module = site / package / name
+                    staged_module.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source / package / name, staged_module)
+            for name in ("test_legacy_migration.py", "test_roundtrip.py"):
+                shutil.copyfile(source / "tests" / name, site / name)
+            env = {
+                "PATH": os.environ["PATH"],
+                "HOME": str(root),
+                "DISPATCH_TEST_INSTALLED_MIGRATION": "1",
+            }
+            process = subprocess.run(
+                [
+                    str(python),
+                    "-IB",
+                    "-m",
+                    "unittest",
+                    "test_legacy_migration.LegacyMigrationTests.test_installed_mtls_source_migration_and_retry",
+                ],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+
+    def test_installed_mtls_source_migration_and_retry(self) -> None:
+        if os.environ.get("DISPATCH_TEST_INSTALLED_MIGRATION") != "1":
+            self._run_isolated_migration()
             return
         from test_roundtrip import identity
 
