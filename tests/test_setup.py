@@ -177,6 +177,20 @@ class SetupTests(unittest.TestCase):
         with self.assertRaises((TypeError, ValueError)):
             journal_paths(config)
 
+    def test_expired_lease_alone_does_not_allow_a_switch(self) -> None:
+        journal = self.home / "dispatch.sqlite"
+        with sqlite3.connect(journal) as db:
+            db.execute("CREATE TABLE work(id,phase,generation,evidence)")
+            db.execute("CREATE TABLE worker_jobs(id,nonce,output)")
+            db.execute("INSERT INTO work VALUES ('job','expired','held',NULL)")
+            db.execute("INSERT INTO worker_jobs VALUES ('job','held',NULL)")
+        db.close()
+        with (
+            self.assertRaisesRegex(ValueError, "missing broker expiry"),
+            held_journals((journal,)),
+        ):
+            self.fail("bare lease expiry admitted")
+
     def test_real_offline_install_idempotence_and_preserved_journal(self) -> None:
         import base64
         import csv

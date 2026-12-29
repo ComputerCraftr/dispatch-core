@@ -16,6 +16,8 @@ import subprocess
 import sys
 import threading
 from dataclasses import dataclass
+from contextlib import contextmanager
+from collections.abc import Generator
 from pathlib import Path
 from typing import cast
 
@@ -119,6 +121,13 @@ def remember(path: Path, offer: routing.Offer) -> None:
 
 def _done(path: Path, offer: routing.Offer) -> None:
     with database.transaction(path) as db:
+        row = db.execute(
+            "SELECT offer,done FROM poller_offers WHERE task=?", (offer.task,)
+        ).fetchone()
+        if row == (routing.encode_offer(offer), 1):
+            return
+        if row != (routing.encode_offer(offer), 0):
+            raise ValueError("offer journal changed")
         if (
             db.execute(
                 "UPDATE poller_offers SET done=1 WHERE task=? AND offer=? AND done=0",
@@ -131,12 +140,21 @@ def _done(path: Path, offer: routing.Offer) -> None:
 
 def _child(config: Path, task: str) -> None:
     settings = read_settings(config)
-    cli.start_worker(settings.worker_config).run_once(expected_task=task)
+    offers = [
+        item for item in pending(settings.spool / "poller.sqlite") if item.task == task
+    ]
+    if len(offers) != 1:
+        raise ValueError("child offer not found")
+    try:
+        state, _ = routing.lease_status(config, offers[0])
+    except (OSError, ValueError):
+        return
+    if state == "active":
+        cli.start_worker(settings.worker_config).run_once(expected_task=task)
 
 
-def serve(config: Path) -> None:
-    """One foreground discovery PID; child claims remain durably fenced."""
-    settings = read_settings(config)
+@contextmanager
+def _exclusive(settings: Settings) -> Generator[None]:
     lock_path = settings.spool / "poller.lock"
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
@@ -149,9 +167,16 @@ def serve(config: Path) -> None:
         ):
             raise ValueError("unsafe poller lock")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _loop(config, settings)
+        yield
     finally:
         os.close(fd)
+
+
+def serve(config: Path) -> None:
+    """One foreground discovery PID; child claims remain durably fenced."""
+    settings = read_settings(config)
+    with _exclusive(settings):
+        _loop(config, settings)
 
 
 def deliver(
@@ -319,6 +344,34 @@ def heartbeat_loop(
             return
 
 
+def reconcile_expired(
+    config: Path,
+    journal: Path,
+    offer: routing.Offer,
+    worker: Worker,
+    phase: str,
+    ack: bytes,
+) -> bool:
+    """Close only an authenticated expiry and an independently retired local claim."""
+    try:
+        routing.verify_expiry(config, offer, ack)
+        if phase == "queued":
+            worker.retire_queued_expiry(config=config, offer=offer, acknowledgement=ack)
+        elif phase == "running":
+            claim = worker.held_claim(offer.task)
+            if claim is None:
+                return False
+            worker.retire_broker_expiry(
+                claim, config=config, offer=offer, acknowledgement=ack
+            )
+        elif phase not in {"qualified", "failed"}:
+            return False
+        _done(journal, offer)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def _run_offers(
     config: Path,
     settings: Settings,
@@ -338,11 +391,26 @@ def _run_offers(
             offer.parameters,
         )
         phase, _ = worker.result(offer.task)
-        if phase in {"qualified", "failed"}:
-            deliver(config, journal, offer, worker, phase)
-        elif (
+        if phase in {"qualified", "failed"} and deliver(
+            config, journal, offer, worker, phase
+        ):
+            continue
+        if offer.task in children:
+            continue
+        if phase == "expired":
+            _done(journal, offer)
+            continue
+        if phase not in {"queued", "running", "qualified", "failed"}:
+            raise ValueError("held routed task requires review")
+        try:
+            state, ack = routing.lease_status(config, offer)
+        except (OSError, ValueError):
+            continue
+        if state == "expired":
+            reconcile_expired(config, journal, offer, worker, phase, ack)
+            continue
+        if (
             phase == "queued"
-            and offer.task not in children
             and len(children) < settings.max_processes
             and cli.routed_fits(settings.worker_config, offer.lane)
             and _free_slots(settings, worker, children) > 0
@@ -375,8 +443,6 @@ def _run_offers(
             )
             beats[offer.task] = (stop, thread)
             thread.start()
-        elif phase not in {"queued", "running"}:
-            raise ValueError("held routed task requires review")
 
 
 def discover_once(
@@ -440,12 +506,40 @@ def _loop(config: Path, settings: Settings) -> None:
             thread.join()
 
 
+def reconcile_only(config: Path) -> dict[str, int]:
+    """Inspect pending offers without launching work under the normal poller lock."""
+    settings = read_settings(config)
+    counts = {"closed": 0, "held": 0}
+    with _exclusive(settings):
+        journal = settings.spool / "poller.sqlite"
+        worker = cli.configured_worker(settings.worker_config)
+        for offer in pending(journal):
+            phase, _ = worker.result(offer.task)
+            if phase == "expired":
+                _done(journal, offer)
+                counts["closed"] += 1
+                continue
+            try:
+                state, ack = routing.lease_status(config, offer)
+                closed = state == "expired" and reconcile_expired(
+                    config, journal, offer, worker, phase, ack
+                )
+            except (OSError, ValueError):
+                closed = False
+            counts["closed" if closed else "held"] += 1
+    return counts
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--run-one")
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument("--run-one")
+    options.add_argument("--reconcile-only", action="store_true")
     args = parser.parse_args()
-    if args.run_one is None:
+    if args.reconcile_only:
+        print(json.dumps(reconcile_only(args.config), sort_keys=True))
+    elif args.run_one is None:
         serve(args.config)
     else:
         if len(args.run_one) != 64 or any(

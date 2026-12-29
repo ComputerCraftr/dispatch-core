@@ -346,6 +346,7 @@ def _callback(
                 fallback.cleanup()
             elif record is not None and started and len(retired) == len(started):
                 scratch.retire(root, claim, directory, record)
+                scratch.record_tree_retired(root, claim, len(retired))
                 if failure is not None:
                     raise RetiredFailure(failure.category, failure.output) from failure
 

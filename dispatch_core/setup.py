@@ -192,7 +192,20 @@ def _intake_journals(path: Path) -> set[Path]:
 def _check_work(db: object) -> None:
     connection = cast(sqlite3.Connection, db)
     phases = {row[0] for row in connection.execute("SELECT DISTINCT phase FROM work")}
-    if phases - {"queued", "waiting", "qualified", "failed"}:
+    if "expired" in phases:
+        # The worker owns authentication and retirement. The installer only
+        # accepts its completed transition, never a bare expired lease.
+        invalid = connection.execute(
+            """SELECT 1 FROM work w LEFT JOIN worker_jobs j ON w.id=j.id
+            WHERE w.phase='expired' AND (j.id IS NULL OR w.generation IS NOT j.nonce
+            OR j.output IS NOT NULL OR w.evidence IS NULL OR w.evidence NOT GLOB 'broker-expiry-v1:*'
+            OR substr(w.evidence,18) GLOB '*[^a-f0-9]*'
+            OR length(substr(w.evidence,18)) NOT BETWEEN 76 AND 32768
+            OR length(substr(w.evidence,18)) % 2 != 0) LIMIT 1"""
+        ).fetchone()
+        if invalid:
+            raise ValueError("missing broker expiry acknowledgement")
+    if phases - {"queued", "waiting", "qualified", "failed", "expired"}:
         raise ValueError("journal has active or uncertain work")
     table = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='notifications'"

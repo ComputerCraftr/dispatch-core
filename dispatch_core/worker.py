@@ -388,6 +388,118 @@ class Worker:
                 RetiredFailure("execution_timeout", retirement_digest.encode()),
             )
 
+    def held_claim(self, task: str) -> Claim | None:
+        """Return an exact still-running generation without changing it."""
+        with self._db() as db:
+            row = db.execute(
+                "SELECT phase,epoch,nonce,pid,owner_start,owner_boot FROM work JOIN worker_jobs USING(id) WHERE id=?",
+                (task,),
+            ).fetchone()
+        if row is None or row[0] != "running":
+            return None
+        _, epoch, nonce, pid, start, boot = row
+        if (
+            type(epoch) is not int
+            or type(pid) is not int
+            or not isinstance(nonce, str)
+            or not isinstance(start, str)
+            or not isinstance(boot, str)
+        ):
+            raise ValueError("invalid running claim")
+        return Claim(task, epoch, nonce, pid, start, boot)
+
+    def retire_broker_expiry(
+        self, claim: Claim, *, config: Path, offer: object, acknowledgement: bytes
+    ) -> None:
+        """Retire one exact dead local claim on authentic broker expiry and tree proof.
+
+        Existing legacy scratch receipts do not satisfy this operation. This
+        records the actual broker exchange, never a fabricated result receipt.
+        """
+        from . import routing, scratch
+
+        if not isinstance(offer, routing.Offer) or claim.task != offer.task:
+            raise ValueError("expiry claim does not match offer")
+        routing.verify_expiry(config, offer, acknowledgement)
+        evidence = "broker-expiry-v1:" + acknowledgement.hex()
+        expected_payload = json.dumps(
+            {
+                "schema": "dispatch-routed-v1",
+                "binding": offer.binding,
+                "parameters": base64.b64encode(offer.parameters).decode("ascii"),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        with self._db() as db:
+            row = db.execute(
+                "SELECT phase,generation,evidence,epoch,nonce,pid,owner_start,owner_boot,callback,input "
+                "FROM work JOIN worker_jobs USING(id) WHERE id=?",
+                (claim.task,),
+            ).fetchone()
+        exact = (
+            claim.nonce,
+            claim.epoch,
+            claim.nonce,
+            claim.pid,
+            claim.start,
+            claim.boot,
+            offer.binding,
+            expected_payload,
+        )
+        if row == ("expired", claim.nonce, evidence, *exact[1:]):
+            return
+        if row is None or (row[1], *row[3:]) != exact:
+            raise ValueError("expiry claim or routed payload changed")
+        with self.retirement_fence(claim) as db:
+            row = db.execute(
+                "SELECT callback,input FROM worker_jobs WHERE id=?", (claim.task,)
+            ).fetchone()
+            if row != (offer.binding, expected_payload):
+                raise ValueError("routed payload changed")
+            scratch.verify_tree_retired(self.root, claim)
+            db.execute(
+                "UPDATE work SET phase='expired',evidence=? WHERE id=?",
+                (evidence, claim.task),
+            )
+
+    def retire_queued_expiry(
+        self, *, config: Path, offer: object, acknowledgement: bytes
+    ) -> None:
+        """Atomically close an unclaimed offer; never launch expired queued work."""
+        from . import routing
+
+        if not isinstance(offer, routing.Offer):
+            raise ValueError("invalid expiry offer")
+        routing.verify_expiry(config, offer, acknowledgement)
+        evidence = "broker-expiry-v1:" + acknowledgement.hex()
+        payload = json.dumps(
+            {
+                "schema": "dispatch-routed-v1",
+                "binding": offer.binding,
+                "parameters": base64.b64encode(offer.parameters).decode("ascii"),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        with self._db() as db:
+            row = db.execute(
+                "SELECT phase,evidence,generation,callback,input FROM work JOIN worker_jobs USING(id) WHERE id=?",
+                (offer.task,),
+            ).fetchone()
+            if row == ("expired", evidence, None, offer.binding, payload):
+                return
+            if row != ("queued", None, None, offer.binding, payload):
+                raise ValueError("queued offer changed")
+            if (
+                db.execute(
+                    "UPDATE work SET phase='expired',evidence=? WHERE id=? AND phase='queued' AND generation IS NULL",
+                    (evidence, offer.task),
+                ).rowcount
+                != 1
+            ):
+                raise ValueError("queued offer changed")
+
     def _execute(self, claim: Claim, name: str, payload: bytes) -> None:
         try:
             result = self.callbacks[name](payload, claim)

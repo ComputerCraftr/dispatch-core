@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+import struct
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -17,6 +18,7 @@ from pathlib import Path
 from . import cli, database, receipts, sender, setup, transport
 from .fields import fields, pairs, strings
 
+EXPIRY = b"dispatch-expiry-v1:"
 HEARTBEAT = b"dispatch-heartbeat-v1:"
 LEASE_NS = 45_000_000_000
 POLL = b"dispatch-discover-v1:"
@@ -467,10 +469,136 @@ def _finish(journal: Path, allowed: tuple[str, ...], body: bytes, peer: str) -> 
             raise ValueError("conflicting terminal result")
 
 
+def _lease_status(
+    journal: Path, allowed: tuple[str, ...], peer: str, body: bytes
+) -> bytes:
+    data = fields(json.loads(body, object_pairs_hook=pairs), {"offer", "nonce"})
+    offer = parse_offer(encode(data["offer"]))
+    if (
+        offer.worker != peer
+        or offer.lane not in allowed
+        or offer.claim_gen <= 0
+        or not isinstance(data["nonce"], str)
+        or re.fullmatch(r"[0-9a-f]{64}", data["nonce"]) is None
+    ):
+        raise ValueError("invalid lease query")
+    expire(journal)
+    with database.transaction(journal) as db:
+        _schema(db)
+        row = db.execute(
+            """SELECT r.offer,w.phase,w.evidence,l.expired,l.deadline,x.digest,x.payload
+               FROM routes r JOIN work w ON w.id=r.task AND w.generation=r.ticket
+               JOIN route_leases l ON l.task=r.task AND l.worker=r.worker AND l.claim_gen=r.claim_gen
+               LEFT JOIN receipts x ON x.task=r.task AND x.generation=r.ticket AND x.gate='result'
+               WHERE r.task=? AND r.ticket=? AND r.worker=? AND r.claim_gen=?""",
+            (offer.task, offer.ticket, peer, offer.claim_gen),
+        ).fetchone()
+        if row is None or row[0] != encode_offer(
+            replace(offer, worker="", claim_gen=0)
+        ):
+            raise ValueError("stale lease query")
+        remaining = row[4] - time.time_ns()
+        if row[1] == "awaiting_remote" and row[3] == 0 and 0 < remaining <= LEASE_NS:
+            return encode({"state": "active", "remaining_ns": remaining})
+        failure = encode(
+            {
+                "schema": "dispatch-failure-v1",
+                "category": "lease_expired",
+                "output_base64": "",
+            }
+        )
+        expected = encode(
+            {
+                "offer": json.loads(encode_offer(offer)),
+                "passed": False,
+                "output": failure.hex(),
+            }
+        )
+        if (row[1], row[2], row[3], row[5], row[6]) != (
+            "failed",
+            digest(expected),
+            1,
+            digest(expected),
+            expected,
+        ):
+            raise ValueError("expiry not established for this claim")
+        return encode({"state": "expired", "remaining_ns": 0})
+
+
+def _status_payload(raw: bytes) -> tuple[str, int]:
+    value = fields(json.loads(raw, object_pairs_hook=pairs), {"state", "remaining_ns"})
+    state, remaining = value["state"], value["remaining_ns"]
+    if (
+        state not in ("active", "expired")
+        or type(remaining) is not int
+        or (state == "expired" and remaining != 0)
+        or (state == "active" and not 0 < remaining <= LEASE_NS)
+    ):
+        raise ValueError("invalid lease status")
+    return state, remaining
+
+
+def lease_status(config: Path, offer: Offer) -> tuple[str, bytes]:
+    """Obtain a fresh nonce-bound authenticated lease status."""
+    cfg = setup.private_json(config)
+    if cfg.get("local_pin") != offer.worker:
+        raise ValueError("lease offer belongs to another worker")
+    peer, port, context, pin, key = sender.connection(config)
+    packet = EXPIRY + encode(
+        {"offer": json.loads(encode_offer(offer)), "nonce": os.urandom(32).hex()}
+    )
+    before = time.monotonic_ns()
+    reply = transport.transmit(
+        (peer, port), context, str(cfg["server_name"]), pin, packet, framed=True
+    )
+    elapsed = time.monotonic_ns() - before
+    if len(reply) <= 32 or not hmac.compare_digest(
+        reply[:32], hmac.digest(key, packet + reply[32:], "sha256")
+    ):
+        raise ValueError("unauthenticated lease acknowledgement")
+    state, remaining = _status_payload(reply[32:])
+    if state == "active" and remaining - elapsed <= 1_000_000_000:
+        raise ValueError("lease too close to expiry")
+    return state, struct.pack("!I", len(packet)) + packet + reply
+
+
+def verify_expiry(config: Path, offer: Offer, evidence: bytes) -> None:
+    """Recheck the original broker request and authentic terminal ACK."""
+    if type(evidence) is not bytes or not 37 < len(evidence) <= 16384:
+        raise ValueError("invalid expiry evidence")
+    size = struct.unpack("!I", evidence[:4])[0]
+    if not 0 < size <= 8192 or len(evidence) <= 4 + size + 32:
+        raise ValueError("invalid expiry evidence")
+    packet, reply = evidence[4 : 4 + size], evidence[4 + size :]
+    if not packet.startswith(EXPIRY):
+        raise ValueError("invalid expiry evidence")
+    body = fields(
+        json.loads(packet[len(EXPIRY) :], object_pairs_hook=pairs), {"offer", "nonce"}
+    )
+    if (
+        parse_offer(encode(body["offer"])) != offer
+        or not isinstance(body["nonce"], str)
+        or re.fullmatch(r"[a-f0-9]{64}", body["nonce"]) is None
+    ):
+        raise ValueError("expiry evidence does not match offer")
+    if setup.private_json(config).get("local_pin") != offer.worker:
+        raise ValueError("expiry offer belongs to another worker")
+    _, _, _, _, key = sender.connection(config)
+    if not hmac.compare_digest(
+        reply[:32], hmac.digest(key, packet + reply[32:], "sha256")
+    ):
+        raise ValueError("unauthenticated expiry acknowledgement")
+    if _status_payload(reply[32:]) != ("expired", 0):
+        raise ValueError("broker did not attest expiry")
+
+
 def handler(journal: Path, allowed: object, key: bytes, peer: str) -> transport.Handler:
     permitted = lanes(allowed)
 
     def serve(packet: bytes) -> bytes:
+        if packet.startswith(EXPIRY) and len(packet) <= 8192:
+            raw = _lease_status(journal, permitted, peer, packet[len(EXPIRY) :])
+            return transport.Reply(hmac.digest(key, packet + raw, "sha256") + raw)
         if packet.startswith(HEARTBEAT) and len(packet) <= 8192:
             _renew(journal, permitted, peer, packet[len(HEARTBEAT) :])
             return hmac.digest(key, HEARTBEAT + packet, "sha256")

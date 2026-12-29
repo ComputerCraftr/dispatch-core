@@ -261,7 +261,9 @@ def sweep_verified(
     """
     records = _records(worker.root)
     entries = sorted(
-        path for path in records.iterdir() if path.suffix not in {".retired", ".intent"}
+        path
+        for path in records.iterdir()
+        if path.suffix not in {".retired", ".intent", ".tree"}
     )
     if len(entries) > 4096:
         raise ValueError("too many scratch records")
@@ -312,3 +314,96 @@ def sweep_verified(
         except (OSError, ValueError, TypeError, KeyError):
             held += 1
     return retired, held
+
+
+def record_tree_retired(root: Path, claim: Claim, count: int) -> None:
+    """Persist Linux supervisor's completed-callback evidence after scratch retirement.
+
+    Only the trusted callback owner invokes this after every started group has
+    positively reported exclusive-subreaper retirement. This is not a verifier
+    for old scratch receipts or a substitute for the dead-owner fence.
+    """
+    if type(count) is not int or not 1 <= count <= 2:
+        raise ValueError("invalid supervised group count")
+    records = _records(root)
+    receipt = records / (claim.nonce + ".retired")
+    info = receipt.lstat()
+    if (
+        not re.fullmatch(r"[a-f0-9]{48}", claim.nonce)
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+        or info.st_nlink != 1
+        or info.st_size != 65
+        or not re.fullmatch(rb"[a-f0-9]{64}\n", receipt.read_bytes())
+        or os.path.lexists(receipt.with_suffix(".json"))
+        or os.path.lexists(receipt.with_suffix(".intent"))
+    ):
+        raise ValueError("scratch retirement not established")
+    payload = (
+        json.dumps(
+            {
+                "schema": "dispatch-tree-retired-v1",
+                "claim": asdict(claim),
+                "scratch_sha256": receipt.read_text().strip(),
+                "groups": count,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        + b"\n"
+    )
+    path = records / (claim.nonce + ".tree")
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb", closefd=False) as output:
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+    finally:
+        os.close(fd)
+    _sync_directory(records)
+
+
+def verify_tree_retired(root: Path, claim: Claim) -> None:
+    """Check the exact durable future-supervisor evidence; never accept old receipts alone."""
+    records = _records(root)
+    path = records / (claim.nonce + ".tree")
+    info = path.lstat()
+    if (
+        not re.fullmatch(r"[a-f0-9]{48}", claim.nonce)
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+        or info.st_nlink != 1
+        or info.st_size > 8192
+    ):
+        raise ValueError("invalid tree retirement evidence")
+    raw = path.read_bytes()
+    value = json.loads(raw)
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"schema", "claim", "scratch_sha256", "groups"}
+        or value["schema"] != "dispatch-tree-retired-v1"
+        or value["claim"] != asdict(claim)
+        or type(value["groups"]) is not int
+        or not 1 <= value["groups"] <= 2
+        or not isinstance(value["scratch_sha256"], str)
+        or re.fullmatch(r"[a-f0-9]{64}", value["scratch_sha256"]) is None
+        or raw
+        != json.dumps(value, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+    ):
+        raise ValueError("invalid tree retirement evidence")
+    receipt = records / (claim.nonce + ".retired")
+    meta = receipt.lstat()
+    if (
+        not stat.S_ISREG(meta.st_mode)
+        or meta.st_uid != os.getuid()
+        or meta.st_mode & 0o077
+        or meta.st_nlink != 1
+        or meta.st_size != 65
+        or receipt.read_bytes() != (value["scratch_sha256"] + "\n").encode()
+        or os.path.lexists(receipt.with_suffix(".json"))
+        or os.path.lexists(receipt.with_suffix(".intent"))
+    ):
+        raise ValueError("scratch retirement mismatch")
