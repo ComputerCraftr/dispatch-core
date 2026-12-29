@@ -6,11 +6,15 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sys
+import sysconfig
 from pathlib import Path
 from typing import Any, cast
 
 from . import setup
 from .fields import arguments, fields, strings
+from .trusted import checked_input_tool
+from .worker import Resources
 
 
 def fingerprint(value: object) -> str:
@@ -73,7 +77,7 @@ def _contract(lane: str, local: dict[str, Any]) -> dict[str, Any]:
         or not 0 <= data["priority"] <= 1000
     ):
         raise ValueError("invalid workload limits")
-    strings(data["exclusive"])
+    Resources(caps["cpu"], caps["memory"], caps["disk"], strings(data["exclusive"]))
     return data
 
 
@@ -86,6 +90,53 @@ def _expand(template: object, values: dict[str, str]) -> list[str]:
     expanded = ["{" + k + "}" for k in values]
     replacements = dict(zip(expanded, values.values(), strict=True))
     return list(arguments([replacements.get(p, p) for p in parts]))
+
+
+def _binary_digest(executable: Path) -> str:
+    if not executable.is_file():
+        raise ValueError("invalid executable")
+    with executable.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _implementation(runtime: Path, template: tuple[str, ...]) -> str:
+    if template[1:3] != ("-IB", "-m"):
+        return "direct"
+    if (
+        len(template) < 4
+        or not sys.flags.isolated
+        or sys.prefix == sys.base_prefix
+        or runtime != Path(sys.executable)
+    ):
+        raise ValueError("module capabilities require this installed isolated runtime")
+    package = template[3].split(".")[0]
+    if not package.isidentifier():
+        raise ValueError("invalid module name")
+    root = Path(sysconfig.get_path("purelib")) / package
+    if root.resolve(strict=True) != root or not (root / "__init__.py").is_file():
+        raise ValueError("installed capability package required")
+    sources = {
+        p.relative_to(root).as_posix(): _binary_digest(p) for p in root.rglob("*.py")
+    }
+    return fingerprint(sources)
+
+
+def capability_digest(
+    templates: dict[str, object], runtime: Path, project: Path
+) -> str:
+    """Bind command shapes, workspace identity and actual installed implementations."""
+    if project.resolve(strict=True) != project or not project.is_dir():
+        raise ValueError("noncanonical project path")
+    return fingerprint(
+        {
+            "commands": templates,
+            "project": hashlib.sha256(str(project).encode()).hexdigest(),
+            "runtime": _binary_digest(runtime),
+            "implementations": {
+                k: _implementation(runtime, strings(v)) for k, v in templates.items()
+            },
+        }
+    )
 
 
 def resolve(lane: str, value: object, *, producer: bool) -> dict[str, Any]:
@@ -105,7 +156,11 @@ def resolve(lane: str, value: object, *, producer: bool) -> dict[str, Any]:
         | names,
     )
     contract = _contract(lane, local)
-    if fingerprint({n: local[n] for n in names}) != contract[role]:
+    templates = {n: local[n] for n in names}
+    if (
+        capability_digest(templates, Path(local["runtime"]), Path(local["project"]))
+        != contract[role]
+    ):
         raise ValueError("wrong local capability implementation")
     values = _inputs(contract["inputs"])
     for key in ("runtime", "project"):
@@ -114,6 +169,8 @@ def resolve(lane: str, value: object, *, producer: bool) -> dict[str, Any]:
             raise ValueError("invalid local capability path")
         values[key] = str(path)
     commands = {n: _expand(local[n], values) for n in names}
+    for argv in commands.values():
+        checked_input_tool(argv, local["executable_sha256"])
     caps = contract["caps"]
     if producer:
         return dict(
@@ -123,13 +180,6 @@ def resolve(lane: str, value: object, *, producer: bool) -> dict[str, Any]:
             project=local["project"],
             executable_sha256=local["executable_sha256"],
         )
-    executable = Path(local["runtime"])
-    if (
-        not executable.is_file()
-        or hashlib.sha256(executable.read_bytes()).hexdigest()
-        != local["executable_sha256"]
-    ):
-        raise ValueError("worker runtime changed")
     return dict(
         **commands,
         cwd=local["project"],

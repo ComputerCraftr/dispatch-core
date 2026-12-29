@@ -321,8 +321,8 @@ class Routes(unittest.TestCase):
             inputs={"floor": "baseline"},
             priority=2,
             exclusive=[],
-            producer=workloads.fingerprint(producer),
-            executor=workloads.fingerprint(self.executor),
+            producer=workloads.capability_digest(producer, exe, self.root),
+            executor=workloads.capability_digest(self.executor, exe, self.root),
             caps=dict(cpu=1, memory=1024, disk=4096, timeout=self.timeout),
         )
         manifest = self.root / "authority.json"
@@ -359,7 +359,15 @@ class Routes(unittest.TestCase):
         (self.root / "source").write_text("1" * 40)
         task = kinds.submit(self.config, lane)
         self.assertEqual(routing.parse_offer(self.request(lane)).task, task)
+        swapped = self.root / "replacement"
+        swapped.write_text("#!/usr/bin/python3\nprint(1)\n")
+        swapped.chmod(0o700)
         overrides: list[dict[str, object]] = [
+            {
+                "runtime": str(swapped),
+                "executable_sha256": routing.digest(swapped.read_bytes()),
+            },
+            {"project": str(self.root.parent)},
             {"capability": "other-v1"},
             {"contract_sha256": "f" * 64},
             {"argv": ["{runtime}", "{project}", "{floor}", "other"]},
@@ -380,6 +388,19 @@ class Routes(unittest.TestCase):
             {"inputs": {"floor": "other"}},
             {"caps": {"cpu": 8}},
         ]
+        for invalid in (
+            {"caps": dict(cpu=2**62, memory=1, disk=1, timeout=30)},
+            {"exclusive": ["b", "a"]},
+        ):
+            candidate = original | invalid
+            setup.publish_file(manifest, routing.encode(candidate), 0o600)
+            for role, params in ((True, setup.private_json(path)), (False, target)):
+                with self.assertRaises(ValueError):
+                    workloads.resolve(
+                        lane,
+                        params | {"contract_sha256": workloads.fingerprint(candidate)},
+                        producer=role,
+                    )
         for change in changes:
             setup.publish_file(manifest, routing.encode(original | change), 0o600)
             with self.assertRaises(ValueError):

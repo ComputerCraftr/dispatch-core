@@ -121,7 +121,7 @@ def _target(value: object) -> dict[str, Any]:
 def _resolved(name: str, raw: Any) -> tuple[dict[str, Any], str]:
     if "contract" in raw:
         policy = workloads.resolve(name, raw, producer=False)
-        return _target(policy), raw["contract_sha256"]
+        return _target(policy) | {"authority": (name, raw)}, raw["contract_sha256"]
     return _target(raw), _binding(name, raw)
 
 
@@ -274,6 +274,13 @@ def _capture(
         return output.read(MAX_OUTPUT + 1)
 
 
+def _recheck(policy: dict[str, Any]) -> None:
+    if "authority" in policy:
+        name, raw = policy["authority"]
+        if _resolved(name, raw)[0] != policy:
+            raise ValueError("worker authority changed")
+
+
 def _callback(
     policy: dict[str, Any],
     root: Path,
@@ -324,6 +331,7 @@ def _callback(
             if parameters is not None:
                 lifecycle.progress(root, claim, "admitting", "running")
             deadline = time.monotonic() + policy["timeout"]
+            _recheck(policy)
             output = _capture(
                 policy["argv"],
                 Path(policy["cwd"]),
@@ -343,6 +351,7 @@ def _callback(
                 str(source) if value == "{output}" else value
                 for value in policy["validator"]
             )
+            _recheck(policy)
             receipt = _capture(
                 validator,
                 Path(policy["cwd"]),
@@ -354,6 +363,7 @@ def _callback(
                 lease_check,
             )
             _check_optional_parameters(parameter_file, parameters, parameter_identity)
+            _recheck(policy)
             if not receipt or len(receipt) > MAX_OUTPUT:
                 raise ValueError("validator produced no bounded receipt")
             return receipt

@@ -150,7 +150,7 @@ Only the lane name is accepted. The producer supplies no command, path, cap
 or revision.
 
 The submitting operator maintains one versioned JSON contract in private
-source control. Provision identical bytes and its independently approved
+source control. Provision the same JSON object and its independently approved
 SHA-256 on both hosts before enabling the lane. Use UTF-8 JSON with sorted
 keys, ASCII escapes, compact separators and no trailing newline. The
 `dispatch_core.workloads.fingerprint` function computes this digest.
@@ -162,8 +162,14 @@ keys, ASCII escapes, compact separators and no trailing newline. The
 | inputs | Named data shared by the source check, action and validator, such as an origin and history floor |
 | caps | Exact integer cpu, memory and disk charges and timeout in seconds |
 | priority, exclusive | Worker priority and exclusive resource names |
-| producer | Fingerprint of the local template object with the sole key `source_argv` |
-| executor | Fingerprint of the local template object with keys `argv` and `validator` |
+| producer | Capability digest for the template with the sole key `source_argv` |
+| executor | Capability digest for the templates with keys `argv` and `validator` |
+
+Use `workloads.capability_digest(templates, runtime, project)` with the local
+command templates and two absolute paths. It binds the executable bytes,
+a hash of the canonical workspace path and, for isolated Python module
+commands, the installed package’s Python sources. Authorize those digests
+in the contract before deployment. Keep paths and executable files local.
 
 The private producer file and worker target each specify `contract` (absolute
 manifest path), `contract_sha256`, `capability`, `project` (absolute working
