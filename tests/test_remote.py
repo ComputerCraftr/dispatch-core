@@ -10,10 +10,10 @@ import subprocess
 import sys
 import time
 import unittest
-from pathlib import Path
 
 import test_cli
 from test_roundtrip import identity
+from wake_fixture import consumer_python
 
 from dispatch_core import cli, completion, database, notifications
 
@@ -95,7 +95,7 @@ class Remote(unittest.TestCase):
                 schema="dispatch-wake-v1",
                 root=str(dest),
                 argv=[
-                    str(Path(sys.executable).resolve()),
+                    consumer_python(),
                     "-B",
                     "-c",
                     "import sys; data=sys.stdin.read(); open(sys.argv[1],'x').write(data); print(data,end='')",

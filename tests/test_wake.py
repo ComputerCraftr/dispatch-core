@@ -14,6 +14,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from wake_fixture import consumer_python
+
 from dispatch_core import database, notifications, wake
 from dispatch_core.cli import enqueue_target
 from dispatch_core.worker import Claim, Worker
@@ -40,7 +42,7 @@ class WakeTests(unittest.TestCase):
                 {
                     "schema": "dispatch-wake-v1",
                     "root": str(self.root),
-                    "argv": [self.python, "-B", "-c", code],
+                    "argv": [consumer_python(), "-B", "-c", code],
                     "timeout": 5,
                     "retry_seconds": 1,
                 }
@@ -102,6 +104,26 @@ class WakeTests(unittest.TestCase):
             wake.consume_once(self.config)
         self.assertEqual(self.state().state, "pending")
 
+    def test_writable_executable_never_claims_event(self) -> None:
+        unsafe = self.root / "consumer"
+        unsafe.write_bytes(b"not executable code")
+        unsafe.chmod(0o775)
+        self.configure("pass")
+        data = json.loads(self.config.read_bytes())
+        data["argv"][0] = str(unsafe)
+        self.config.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "consumer executable is not trusted"):
+            wake.consume_once(self.config)
+        self.assertEqual(self.state().state, "pending")
+
+    def check_startup(self, process: subprocess.Popen[bytes]) -> None:
+        if process.poll() is not None:
+            assert process.stderr
+            self.fail(
+                f"wake exited {process.returncode}: {process.stderr.read(2048)!r}"
+            )
+        time.sleep(0.02)
+
     def test_wake_service_consumes_then_stops_idle(self) -> None:
         self.configure('import sys; print(sys.stdin.readline(),end="")')
         process = subprocess.Popen(
@@ -120,7 +142,7 @@ class WakeTests(unittest.TestCase):
         try:
             end = time.monotonic() + 10
             while self.state().state != "consumed" and time.monotonic() < end:
-                time.sleep(0.02)
+                self.check_startup(process)
             self.assertEqual(self.state().state, "consumed")
             process.send_signal(signal.SIGTERM)
             self.assertEqual(process.wait(timeout=10), 0)
@@ -149,7 +171,7 @@ class WakeTests(unittest.TestCase):
         try:
             end = time.monotonic() + 10
             while self.state().state != "attempted" and time.monotonic() < end:
-                time.sleep(0.02)
+                self.check_startup(process)
             self.assertEqual(self.state().state, "attempted")
             time.sleep(1.2)
             self.assertEqual(self.state().attempts, 1)
@@ -185,7 +207,7 @@ class WakeTests(unittest.TestCase):
         try:
             end = time.monotonic() + 10
             while not marker.exists() and time.monotonic() < end:
-                time.sleep(0.02)
+                self.check_startup(process)
             self.assertTrue(marker.exists())
             pid = int(marker.read_text())
             process.send_signal(signal.SIGTERM)
