@@ -3,9 +3,9 @@
 
 import hmac
 import json
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from dispatch_core import database, renewal, routing, setup, workloads
@@ -18,6 +18,8 @@ class RegistrationTests(unittest.TestCase):
             authority = root / "authority.json"
             previous = root / "old.json"
             producer = root / "producer.json"
+            active = root / "sample-v1.json"
+            fresh = dict(contract_sha256="7" * 64)
             journal = root / "state.sqlite"
             old = dict(lane="sample-v1", revision=1)
             source = dict(contract_sha256=workloads.fingerprint(old))
@@ -41,10 +43,16 @@ class RegistrationTests(unittest.TestCase):
             for path, payload in (
                 (
                     authority,
-                    dict(previous=str(previous), producer=str(producer), policy=policy),
+                    dict(
+                        active=str(active),
+                        previous=str(previous),
+                        producer=str(producer),
+                        policy=policy,
+                    ),
                 ),
                 (previous, old),
                 (producer, source),
+                (active, source),
             ):
                 setup.publish_file(path, routing.encode(payload), 0o600)
             with patch.object(
@@ -80,7 +88,7 @@ class RegistrationTests(unittest.TestCase):
                     "verify_renewal",
                     return_value=dict(lane="sample-v1", revision=2),
                 ),
-                patch.object(renewal, "_materialize", return_value=source),
+                patch.object(renewal, "_materialize", return_value=fresh),
             ):
                 for _ in range(2):
                     packet = response()
@@ -90,10 +98,15 @@ class RegistrationTests(unittest.TestCase):
                     )
                     with self.assertRaises(ValueError):
                         serve(packet)
+                self.assertEqual(setup.private_json(active), fresh)
+                setup.publish_file(active, b'{"unexpected":true}', 0o600)
+                with self.assertRaisesRegex(ValueError, "producer changed"):
+                    serve(response())
+                self.assertEqual(setup.private_json(active), {"unexpected": True})
             with database.transaction(journal) as db:
                 self.assertEqual(
                     db.execute("SELECT revision FROM registrations").fetchall(), [(2,)]
                 )
             self.assertEqual(
-                setup.private_json(authority.with_suffix(".accepted")), source
+                setup.private_json(authority.with_suffix(".accepted")), fresh
             )

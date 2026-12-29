@@ -6,10 +6,10 @@ from __future__ import annotations
 import hmac
 import json
 import os
-from pathlib import Path
 import re
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 from . import database, routing, sender, setup, transport, workloads
@@ -19,17 +19,28 @@ HELLO = b"dispatch-capability-challenge-v1:"
 REGISTER = b"dispatch-capability-register-v1:"
 
 
+def _publish(path: Path, payload: bytes) -> None:
+    setup.publish_file(path, payload, 0o600)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def _pin(path: Path, payload: bytes) -> None:
     if path.exists() or path.is_symlink():
         if routing.encode(setup.private_json(path)) != payload:
             raise ValueError("conflicting capability record")
     else:
-        setup.publish_file(path, payload, 0o600)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        _publish(path, payload)
+
+
+def _activate(target: Path, prior: dict[str, Any], fresh: dict[str, Any]) -> None:
+    current = setup.private_json(target)
+    if current != prior and current != fresh:
+        raise ValueError("producer changed during renewal")
+    _publish(target, routing.encode(fresh))
 
 
 def _materialize(
@@ -128,6 +139,7 @@ def handler(
                 raise ValueError("oversized registration reply")
             _record(journal, peer, contract, report)
             _pin(authority.with_suffix(".accepted"), routing.encode(fresh))
+            _activate(Path(str(trusted["active"])), producer, fresh)
         return transport.Reply(hmac.digest(key, packet + raw, "sha256") + raw)
 
     return serve
@@ -199,4 +211,4 @@ def renew(config: Path, lane: str) -> None:
     targets[lane] = _materialize(local, contract, producer=False)
     if routing.encode(setup.private_json(worker)) != before:
         raise ValueError("worker settings changed")
-    setup.publish_file(worker, routing.encode(data), 0o600)
+    _publish(worker, routing.encode(data))
