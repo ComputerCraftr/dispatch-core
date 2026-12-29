@@ -157,7 +157,8 @@ def capture_spawn(
     return capture
 
 
-def _image(pid: int, policy: Approval) -> None:
+def verify_launch_image(pid: int, policy: Approval) -> None:
+    """Check the live executable, fixed command and operator-approved adapter."""
     exe = Path(f"/proc/{pid}/exe")
     service.trusted(_PYTHON.parent)
     target = _PYTHON.resolve(strict=True)
@@ -233,7 +234,7 @@ class Admission:
                     item.deadline_ns and time.monotonic_ns() >= item.deadline_ns
                 ):
                     raise lease_guard.LeaseLost("inactive guardian lease")
-                _image(pid, self.policy)
+                verify_launch_image(pid, self.policy)
                 self.launcher.check(pid, fd)
                 current = replace(item, deadline_ns=deadline)
                 current.check(pid, self.launcher.ticks, packet, self.launcher.boot)

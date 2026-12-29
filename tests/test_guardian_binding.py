@@ -14,9 +14,10 @@ import unittest
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
-if sys.platform == "linux":
+if TYPE_CHECKING or sys.platform == "linux":
     from dispatch_core import guardian_binding as bridge
     from dispatch_core import lease_guard, routing
     from verified_tooling.process import guardian_service as service
@@ -47,8 +48,8 @@ class BindingTests(unittest.TestCase):
         self.publish = self.enterContext(patch.object(service, "publish_authorized"))
         self.enterContext(patch.object(service, "verify_input"))
         self.enterContext(patch.object(service, "verify_seal"))
-        self.check_image = bridge._image
-        self.image = self.enterContext(patch.object(bridge, "_image"))
+        self.check_image = bridge.verify_launch_image
+        self.image = self.enterContext(patch.object(bridge, "verify_launch_image"))
         self.lease = self.enterContext(
             patch.object(
                 lease_guard,
