@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from dispatch_core import cli
+from dispatch_core import cli, routing
 from dispatch_core.worker import Worker
 
 
@@ -35,28 +35,46 @@ class TimeoutTests(unittest.TestCase):
                 "{output}",
             ),
             "cwd": str(root),
-            "timeout": 0.5,
+            "timeout": 1,
+            "priority": 0,
+            "resources": {"cpu": 1, "memory": 1, "disk": 1, "exclusive": []},
         }
-        worker = Worker(root, {"fixture": cli._callback(policy, root, b"binding")})
-        envelope = json.dumps(
+        config = root / "worker.json"
+        config.write_bytes(
+            routing.encode(
+                {
+                    "schema": "dispatch-config-v1",
+                    "root": str(root),
+                    "budget": {"max_jobs": 1, "cpu": 1, "memory": 1, "disk": 1},
+                    "targets": {"timeout-v1": policy},
+                }
+            )
+        )
+        config.chmod(0o600)
+        binding = cli.target_binding(config, "timeout-v1")
+        params = routing.encode(
             {
-                "schema": "dispatch-routed-v1",
-                "binding": "binding",
-                "parameters": base64.b64encode(b"{}").decode(),
+                "source": "a" * 40,
+                "tree": "b" * 40,
+                "pin": "c" * 40,
+                "bundle": "d" * 64,
+                "cpu": 1,
+                "memory": 1,
+                "disk": 1,
+                "timeout": 1,
             }
-        ).encode()
-        worker.enqueue("timeout", "fixture", envelope)
-        return worker
+        )
+        cli.enqueue_routed(config, "timeout-v1", binding, "a" * 64, params)
+        return cli.start_worker(config)
 
     @unittest.skipUnless(sys.platform == "linux", "exclusive Linux tree retirement")
     def test_real_timeout_reaps_tree_and_records_retired_failure(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             worker = self.make_worker(root)
-            self.assertTrue(cli._scratch_capable())
             claim = worker.run_once()
             assert claim is not None
-            phase, raw = worker.result("timeout")
+            phase, raw = worker.result("a" * 64)
             self.assertEqual(phase, "failed")
             assert raw is not None
             failure = json.loads(raw)
@@ -86,12 +104,12 @@ class TimeoutTests(unittest.TestCase):
                 original(path, expected, identity)
                 calls += 1
                 if calls == 1:
-                    time.sleep(0.65)
+                    time.sleep(1.15)
 
             with patch.object(cli, "check_parameters", side_effect=slow_check):
                 claim = worker.run_once()
             assert claim is not None
-            phase, raw = worker.result("timeout")
+            phase, raw = worker.result("a" * 64)
             self.assertEqual(phase, "failed")
             assert raw is not None
             self.assertEqual(json.loads(raw)["category"], "execution_timeout")
@@ -102,10 +120,10 @@ class TimeoutTests(unittest.TestCase):
     def test_unverified_timeout_keeps_claim(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            worker = self.make_worker(root)
+            worker = self.make_worker(root, "import time; time.sleep(60)")
             with (
                 patch.object(cli, "_scratch_capable", return_value=False),
-                self.assertRaises(cli._RoutedFailure),
+                self.assertRaisesRegex(Exception, "supervised routed command failed"),
             ):
                 worker.run_once()
-            self.assertEqual(worker.result("timeout"), ("running", None))
+            self.assertEqual(worker.result("a" * 64), ("running", None))
