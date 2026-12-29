@@ -210,11 +210,82 @@ def heartbeat(config: Path, offer: Offer) -> None:
         raise ValueError("unauthenticated heartbeat acknowledgement")
 
 
-def queue(journal: Path, offer: Offer, policy: str) -> None:
+def predecessor_ready(db: sqlite3.Connection, after: tuple[str, str, str]) -> bool:
+    """Require one exact successful predecessor, consumed receipt and no blocker."""
+    task, ticket, policy = after
+    tables = db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('notifications','work','routes','receipts')"
+    ).fetchall()
+    if len(tables) != 4:
+        return False
+    row = db.execute(
+        """SELECT n.event,w.evidence,r.policy,p.payload FROM notifications n
+        JOIN work w ON w.id=n.task AND w.generation=n.generation AND w.evidence=n.evidence
+        JOIN routes r ON r.task=w.id AND r.ticket=w.generation
+        JOIN receipts p ON p.task=w.id AND p.generation=w.generation AND p.digest=w.evidence AND p.gate='result'
+        WHERE n.task=? AND n.generation=? AND n.state='consumed'
+        AND w.phase='qualified' AND r.outcome='qualified'""",
+        (task, ticket),
+    ).fetchone()
+    if row is None:
+        return False
+    event, evidence, actual_policy, payload = row
+    if (
+        actual_policy != policy
+        or not isinstance(payload, bytes)
+        or digest(payload) != evidence
+    ):
+        return False
+    if event != digest(encode([task, ticket, evidence])):
+        return False
+    table = db.execute(
+        "SELECT type FROM sqlite_master WHERE name='blockers'"
+    ).fetchone()
+    if table is None:
+        return True
+    if table != ("table",):
+        return False
+    return (
+        db.execute(
+            "SELECT 1 FROM blockers WHERE task=? AND ticket=?", (task, ticket)
+        ).fetchone()
+        is None
+    )
+
+
+def _bind_continuation(
+    db: sqlite3.Connection, offer: Offer, after: tuple[str, str, str]
+) -> None:
+    if after[0] == offer.task or not predecessor_ready(db, after):
+        raise ValueError("predecessor not qualified, consumed and unblocked")
+    db.execute("""CREATE TABLE IF NOT EXISTS continuations (
+        predecessor TEXT NOT NULL, ticket TEXT NOT NULL, successor TEXT NOT NULL UNIQUE,
+        PRIMARY KEY(predecessor,ticket))""")
+    row = db.execute(
+        "SELECT successor FROM continuations WHERE predecessor=? AND ticket=?",
+        after[:2],
+    ).fetchone()
+    if row is None:
+        db.execute(
+            "INSERT INTO continuations VALUES (?,?,?)", (after[0], after[1], offer.task)
+        )
+    elif row != (offer.task,):
+        raise ValueError("predecessor already has a successor")
+
+
+def queue(
+    journal: Path,
+    offer: Offer,
+    policy: str,
+    *,
+    after: tuple[str, str, str] | None = None,
+) -> None:
     if offer.claim_gen:
         raise ValueError("cannot submit a claimed job")
     with database.transaction(journal) as db:
         _schema(db)
+        if after is not None:
+            _bind_continuation(db, offer, after)
         row = (offer.task, offer.ticket, offer.lane, encode_offer(offer), policy)
         if (
             db.execute("SELECT 1 FROM work WHERE id=?", (offer.task,)).fetchone()

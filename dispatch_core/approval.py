@@ -113,7 +113,74 @@ def _offer(policy: dict[str, object]) -> routing.Offer:
     )
 
 
-def approved(config: Path, path: Path, *, submit: bool) -> Approval:
+def _continuation(
+    policy: dict[str, object], config: Path
+) -> tuple[str, str, str] | None:
+    task, ticket = policy.get("after_task"), policy.get("after_ticket")
+    if "after_task" not in policy and "after_ticket" not in policy:
+        return None
+    require(isinstance(task, str) and re.fullmatch("[0-9a-f]{64}", task))
+    require(isinstance(ticket, str) and re.fullmatch("[0-9a-f]{64}", ticket))
+    require(policy.get("auto_submit") is False and task != policy.get("task"))
+    parent = setup.private_json(config.parent / "approved" / (str(task) + ".json"))
+    require(
+        parent.get("schema") == "dispatch-approval-v1"
+        and parent.get("approved") is True
+    )
+    require(parent.get("task") == task and parent.get("ticket") == ticket)
+    require("after_task" not in parent and "after_ticket" not in parent)
+    return str(task), str(ticket), sha(routing.encode(parent))
+
+
+def continue_ready(config: Path) -> None:
+    """Queue an explicitly approved successor only after durable consumption."""
+    cfg = setup.private_json(config)
+    journal = Path(str(cfg["root"])) / "dispatch.sqlite"
+    require(journal.resolve() == journal)
+    for path in sorted((config.parent / "approved").glob("*.json")):
+        policy = setup.private_json(path)
+        if "after_task" not in policy and "after_ticket" not in policy:
+            continue
+        after = _continuation(policy, config)
+        if after is None:
+            raise ValueError("missing continuation")
+        offer = _offer(policy)
+        require(path == config.parent / "approved" / (offer.task + ".json"))
+        with database.transaction(journal) as db:
+            if not routing.predecessor_ready(db, after):
+                continue
+            row = db.execute(
+                "SELECT task,ticket,lane,offer,policy FROM routes WHERE task=?",
+                (offer.task,),
+            ).fetchone()
+            if row is not None:
+                require(
+                    row
+                    == (
+                        offer.task,
+                        offer.ticket,
+                        offer.lane,
+                        routing.encode_offer(offer),
+                        sha(routing.encode(policy)),
+                    )
+                )
+                require(
+                    db.execute(
+                        "SELECT successor FROM continuations WHERE predecessor=? AND ticket=?",
+                        after[:2],
+                    ).fetchone()
+                    == (offer.task,)
+                )
+                continue
+        limit = policy["admit_by"]
+        if type(limit) is int and time.time() >= limit:
+            continue
+        approved(config, path, submit=True, expected_policy=sha(routing.encode(policy)))
+
+
+def approved(
+    config: Path, path: Path, *, submit: bool, expected_policy: str | None = None
+) -> Approval:
     cfg = setup.private_json(config)
     journal = Path(str(cfg["root"])) / "dispatch.sqlite"
     require(journal.resolve() == journal)
@@ -122,6 +189,8 @@ def approved(config: Path, path: Path, *, submit: bool) -> Approval:
     if receipt is not None:
         path = config.parent / "approved" / (receipt[0] + ".json")
     policy = setup.private_json(path)
+    if expected_policy is not None:
+        require(submit and sha(routing.encode(policy)) == expected_policy)
     require(policy["schema"] == "dispatch-approval-v1" and policy["approved"] is True)
     offer = _offer(policy)
     require(path == config.parent / "approved" / (offer.task + ".json"))
@@ -129,12 +198,16 @@ def approved(config: Path, path: Path, *, submit: bool) -> Approval:
     require(project.resolve(strict=True) == project and project.is_dir())
     expected = ""
     fingerprint = sha(routing.encode(policy))
+    after = _continuation(policy, config) if receipt is None else None
+    if after is not None:
+        with database.transaction(journal) as db:
+            require(routing.predecessor_ready(db, after))
     check_inputs(policy["checks"], Path.home())
     if receipt is None:
         limit = policy["admit_by"]
         require(type(limit) is int and time.time() < limit)
         require(offer.lane in _allowed(config, journal))
-        routing.queue(journal, offer, fingerprint)
+        routing.queue(journal, offer, fingerprint, after=after)
         outcome = True
     else:
         _, result, passed, commitment = receipt

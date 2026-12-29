@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from verified_tooling.process.process_group import (
     GroupInterrupted,
@@ -33,6 +33,12 @@ from .fields import arguments, fields, pairs
 MAX_CONFIG = 65_536
 MAX_ACK = 256
 _stop = threading.Event()
+
+
+def _has_continuation(value: object) -> bool:
+    return isinstance(value, dict) and "continuation_config" in cast(
+        dict[str, object], value
+    )
 
 
 def _config(path: Path) -> dict[str, Any]:
@@ -64,10 +70,11 @@ def _config(path: Path) -> dict[str, Any]:
         after.st_ctime_ns,
     ) or len(raw) != before.st_size:
         raise ValueError("configuration changed")
-    item = fields(
-        json.loads(raw, object_pairs_hook=pairs),
-        {"schema", "root", "argv", "timeout", "retry_seconds"},
-    )
+    parsed: object = json.loads(raw, object_pairs_hook=pairs)
+    keys = {"schema", "root", "argv", "timeout", "retry_seconds"}
+    if _has_continuation(parsed):
+        keys.add("continuation_config")
+    item = fields(parsed, keys)
     if item["schema"] != "dispatch-wake-v1":
         raise ValueError("invalid wake config")
     argv = arguments(item["argv"])
@@ -82,6 +89,17 @@ def _config(path: Path) -> dict[str, Any]:
         or not 1 <= retry <= 300
     ):
         raise ValueError("invalid wake policy")
+    if "continuation_config" in item:
+        from . import setup
+
+        continuation = item["continuation_config"]
+        if not isinstance(continuation, str):
+            raise ValueError("invalid continuation configuration")
+        path = Path(continuation)
+        if not path.is_absolute() or path.resolve(strict=True) != path:
+            raise ValueError("invalid continuation configuration")
+        if setup.private_json(path).get("root") != root:
+            raise ValueError("continuation journal differs from wake journal")
     executable = Path(argv[0])
     info = executable.lstat()
     if (
@@ -153,12 +171,20 @@ def _execute(argv: list[str], event: str, timeout: int) -> tuple[int, bytes]:
             os.close(saved)
 
 
+def _continue(policy: dict[str, Any]) -> None:
+    if "continuation_config" in policy:
+        from . import approval
+
+        approval.continue_ready(Path(policy["continuation_config"]))
+
+
 def consume_once(config_path: Path) -> str:
     """Deliver one pending notification; ambiguous attempts are never resent."""
     policy = _config(config_path)
     root = Path(policy["root"])
     item = _next(root)
     if item is None:
+        _continue(policy)
         return "idle"
     try:
         code, ack = _execute(policy["argv"], item.event, policy["timeout"])
@@ -169,11 +195,15 @@ def consume_once(config_path: Path) -> str:
     with database.transaction(root / "dispatch.sqlite") as db:
         if code == 0 and ack == item.event.encode("ascii") + b"\n":
             notifications.acknowledge(db, item)
-            return "consumed"
-        if code == 75:
+            result = "consumed"
+        elif code == 75:
             notifications.refused(db, item, policy["retry_seconds"])
-            return "refused"
-    return "ambiguous"
+            result = "refused"
+        else:
+            return "ambiguous"
+    if result == "consumed":
+        _continue(policy)
+    return result
 
 
 def serve(config_path: Path, *, idle_seconds: float = 1.0) -> None:
