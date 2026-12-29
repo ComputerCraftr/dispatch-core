@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import pwd
@@ -28,13 +29,14 @@ _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 class AgentProfile:
     """Validated local executable, target, protocol and bounded runtime."""
 
-    adapter: Literal["codex-exec", "agy-print", "fixed-v1"]
+    adapter: Literal["codex-exec", "agy-print", "fixed-v1", "opencode-run"]
     executable: Path
     project: Path
     project_id: str
     conversation: str
     capabilities: tuple[str, ...]
     timeout: int
+    executable_sha256: str | None = None
 
 
 def _identity(path: Path) -> tuple[int, int, int, int, int]:
@@ -45,6 +47,29 @@ def _identity(path: Path) -> tuple[int, int, int, int, int]:
 def _canonical(path: Path) -> None:
     if not path.is_absolute() or path.resolve(strict=True) != path:
         raise ValueError("absolute canonical path required")
+
+
+def _is_opencode(value: object) -> bool:
+    return (
+        isinstance(value, dict)
+        and cast(dict[str, object], value).get("adapter") == "opencode-run"
+    )
+
+
+def _opencode_digest(
+    item: dict[str, object], executable: Path, adapter: object
+) -> str | None:
+    if adapter != "opencode-run":
+        return None
+    digest = item["executable_sha256"]
+    if not isinstance(digest, str) or not _EVENT.fullmatch(digest):
+        raise ValueError("OpenCode executable digest required")
+    before_tool = _identity(executable)
+    with executable.open("rb") as binary:
+        actual = hashlib.file_digest(binary, "sha256").hexdigest()
+    if actual != digest or before_tool != _identity(executable):
+        raise ValueError("OpenCode executable identity mismatch")
+    return digest
 
 
 def load_profile(path: Path) -> AgentProfile:
@@ -64,23 +89,24 @@ def load_profile(path: Path) -> AgentProfile:
         raw = source.read(_LIMIT + 1)
     if len(raw) > _LIMIT or before != _identity(path) or len(raw) != info.st_size:
         raise ValueError("profile changed or too large")
-    item = fields(
-        json.loads(raw, object_pairs_hook=pairs),
-        {
-            "schema",
-            "adapter",
-            "executable",
-            "project",
-            "project_id",
-            "conversation",
-            "capabilities",
-            "timeout",
-        },
-    )
+    data: object = json.loads(raw, object_pairs_hook=pairs)
+    keys = {
+        "schema",
+        "adapter",
+        "executable",
+        "project",
+        "project_id",
+        "conversation",
+        "capabilities",
+        "timeout",
+    }
+    if _is_opencode(data):
+        keys.add("executable_sha256")
+    item = fields(data, keys)
     if item["schema"] != "dispatch-agent-profile-v1":
         raise ValueError("invalid profile schema")
     adapter = item["adapter"]
-    if adapter not in ("codex-exec", "agy-print", "fixed-v1"):
+    if adapter not in ("codex-exec", "agy-print", "fixed-v1", "opencode-run"):
         raise ValueError("unknown adapter")
     if not all(
         isinstance(item[k], str)
@@ -99,6 +125,7 @@ def load_profile(path: Path) -> AgentProfile:
         or not os.access(executable, os.X_OK)
     ):
         raise ValueError("untrusted executable")
+    digest = _opencode_digest(item, executable, adapter)
     if not project.is_dir():
         raise ValueError("project must be a directory")
     conversation = cast(str, item["conversation"])
@@ -123,7 +150,14 @@ def load_profile(path: Path) -> AgentProfile:
     if type(timeout) is not int or not 1 <= timeout <= 300:
         raise ValueError("invalid timeout")
     return AgentProfile(
-        adapter, executable, project, project_id, conversation, tuple(required), timeout
+        adapter,
+        executable,
+        project,
+        project_id,
+        conversation,
+        tuple(required),
+        timeout,
+        digest,
     )
 
 
@@ -152,6 +186,8 @@ def consumer_argv(profile: AgentProfile, event: str, last: Path) -> list[str]:
             "--print",
             prompt,
         ]
+    if profile.adapter == "opencode-run":
+        raise ValueError("OpenCode existing session cannot be verified safely")
     return [
         str(profile.executable),
         "--project",
@@ -278,6 +314,8 @@ def deliver(profile: AgentProfile, event: str) -> str:
     """Invoke one trusted adapter; return accepted, busy, or unknown."""
     if not _EVENT.fullmatch(event):
         raise ValueError("invalid event")
+    if profile.adapter == "opencode-run":
+        return "unknown"
     before_tool, before_project = (
         _identity(profile.executable),
         _identity(profile.project),
