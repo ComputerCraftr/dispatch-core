@@ -313,7 +313,7 @@ class Routes(unittest.TestCase):
     def test_kind_across_source_changes_with_exact_capacity_and_command(self) -> None:
         kind = self.install_kind()
         lane = self.lanes[0]
-        tasks = []
+        tasks: list[str] = []
         for char in ("1", "2"):
             (self.root / "source").write_text(char * 40)
             tasks.append(kinds.submit(self.config, lane))
