@@ -8,6 +8,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
+from dispatch_core import database
 from dispatch_core.worker import MAX_INPUT, Claim, RetiredFailure, Worker
 
 
@@ -53,13 +54,13 @@ class FailedWorkerTests(unittest.TestCase):
             worker.run_once()
         self.assertEqual(worker.result("a"), ("running", None))
         self.assertIsNone(worker.run_once())
-        with worker._db() as db:
+        with database.transaction(self.root / "dispatch.sqlite") as db:
             row = db.execute(
                 "SELECT epoch,nonce,pid,owner_start,owner_boot FROM worker_jobs WHERE id='a'"
             ).fetchone()
         claim = Claim("a", *row)
         with self.assertRaisesRegex(ValueError, "stale claim"):
-            worker._fail(
+            worker.fail_retired(
                 replace(claim, nonce="stale"), RetiredFailure("target_nonzero", b"")
             )
         self.assertEqual(worker.result("a"), ("running", None))

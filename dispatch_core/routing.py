@@ -190,7 +190,7 @@ def demand(packet: bytes, allowed: tuple[str, ...], peer: str) -> Demand:
     cap = data["capacity"]
     if (
         not isinstance(cap, list)
-        or len(cap) != 3
+        or len(cast(list[object], cap)) != 3
         or any(type(x) is not int or not 0 < x < 2**63 for x in cast(list[object], cap))
         or type(data["slots"]) is not int
         or not 1 <= data["slots"] <= 32

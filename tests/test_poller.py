@@ -164,8 +164,7 @@ class PollerTests(unittest.TestCase):
         path.write_bytes(self.parameters)
         path.chmod(0o600)
         identity = (path.stat().st_dev, path.stat().st_ino)
-        poller_cli = __import__("dispatch_core.cli", fromlist=["_check_parameters"])
-        check = vars(poller_cli)["_check_parameters"]
+        check = cli.check_parameters
         check(path, self.parameters, identity)
         path.unlink()
         path.symlink_to(self.worker_config)

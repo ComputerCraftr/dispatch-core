@@ -332,7 +332,7 @@ class Worker:
             if not receipts.accept(db, claim.task, claim.nonce, "result", output):
                 raise ValueError("required result gate is incomplete")
 
-    def _fail(self, claim: Claim, failure: RetiredFailure) -> None:
+    def fail_retired(self, claim: Claim, failure: RetiredFailure) -> None:
         """Commit only an exact live claim after trusted verified-retirement signal."""
         if _identity() != (claim.pid, claim.start, claim.boot):
             raise ValueError("claim belongs to another process")
@@ -353,7 +353,7 @@ class Worker:
         try:
             result = self.callbacks[name](payload, claim)
         except RetiredFailure as failure:
-            self._fail(claim, failure)
+            self.fail_retired(claim, failure)
             return
         if type(result) is not bytes or not 0 < len(result) <= MAX_OUTPUT:
             raise ValueError("invalid response; claim remains held")

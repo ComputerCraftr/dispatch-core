@@ -527,7 +527,7 @@ def publish_file(path: Path, data: bytes, mode: int) -> None:
             tmp.unlink()
 
 
-def _service_files(
+def managed_files(
     home: Path, platform: str, paths: Layout, python: Path, final: Path
 ) -> dict[Path, bytes]:
     from .installed import service_files
@@ -559,7 +559,7 @@ def _existing_manifest(paths: Layout) -> dict[str, object] | None:
     return value
 
 
-def _check_managed(
+def check_managed(
     files: dict[Path, bytes],
     previous: dict[str, object] | None,
     *,
@@ -653,8 +653,8 @@ def _install(
         verify_headless_launcher(final)
     current = paths.data / "venv"
     target = str(final.relative_to(paths.data))
-    files = _service_files(home, platform, paths, current / "bin/python", final)
-    _check_managed(files, previous, allow_additions=True)
+    files = managed_files(home, platform, paths, current / "bin/python", final)
+    check_managed(files, previous, allow_additions=True)
     if (
         previous is not None
         and previous["revision"] == revision
@@ -801,11 +801,11 @@ def status(
         "wheel_sha256": digest,
     }:
         raise ValueError("installed environment marker differs")
-    files = _service_files(
+    files = managed_files(
         home, platform, paths, current / "bin/python", paths.data / "versions" / digest
     )
     old = cast(dict[str, str], record["files"])
-    _check_managed(files, record, allow_additions=True)
+    check_managed(files, record)
     pending = set(old) != {str(path) for path in files}
     return {
         "status": "configured",
@@ -828,7 +828,7 @@ def _uninstall(home: Path, platform: str, *, xdg: dict[str, str] | None = None) 
     record = _existing_manifest(paths)
     assert record is not None
     current = paths.data / "venv"
-    files = _service_files(
+    files = managed_files(
         home,
         platform,
         paths,
@@ -836,7 +836,7 @@ def _uninstall(home: Path, platform: str, *, xdg: dict[str, str] | None = None) 
         paths.data / "versions" / str(record["wheel_sha256"]),
     )
     old = cast(dict[str, str], record["files"])
-    _check_managed(files, record, allow_additions=True)
+    check_managed(files, record)
     files = {path: data for path, data in files.items() if str(path) in old}
     _service_down(paths, platform)
     journals = journal_paths(paths.config)

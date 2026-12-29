@@ -78,10 +78,10 @@ def checked_tool(path: Path, digest: str) -> None:
 
 def check_inputs(checks: object, home: Path) -> None:
     """Only local policy supplies argv. No substitutions from the transport."""
-    if not isinstance(checks, list) or not 1 <= len(checks) <= 16:
-        raise ValueError("missing source checks")
     from typing import cast
 
+    if not isinstance(checks, list) or not 1 <= len(cast(list[object], checks)) <= 16:
+        raise ValueError("missing source checks")
     for value in cast(list[object], checks):
         check = fields(value, {"argv", "executable_sha256", "stdout_sha256"})
         argv = list(arguments(check["argv"]))
@@ -201,7 +201,7 @@ def main() -> None:
     if args.task:
         print(submit(config, args.task))
         return
-    failures = []
+    failures: list[str] = []
     for path in sorted(folder.glob("*.json")):
         try:
             policy = setup.private_json(path)

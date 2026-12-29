@@ -371,7 +371,7 @@ class SetupTests(unittest.TestCase):
     def test_optional_macos_files_and_safe_legacy_upgrade(self) -> None:
         import plistlib
 
-        from dispatch_core.setup import _check_managed, _service_files
+        from dispatch_core.setup import check_managed, managed_files
 
         paths = layout(self.home, "darwin")
         for directory in (paths.config, paths.state, paths.service, paths.data):
@@ -381,7 +381,7 @@ class SetupTests(unittest.TestCase):
         receive.chmod(0o600)
         final = paths.data / "versions" / ("a" * 64)
         python = paths.data / "venv/bin/python"
-        original = _service_files(self.home, "darwin", paths, python, final)
+        original = managed_files(self.home, "darwin", paths, python, final)
         old = {}
         for path, data in original.items():
             path.write_bytes(data)
@@ -393,11 +393,11 @@ class SetupTests(unittest.TestCase):
         headless = paths.config / "headless.json"
         headless.write_text(json.dumps({"root": str(root)}))
         headless.chmod(0o600)
-        files = _service_files(self.home, "darwin", paths, python, final)
+        files = managed_files(self.home, "darwin", paths, python, final)
         self.assertEqual(len(files), 4)
-        _check_managed(files, previous, allow_additions=True)
+        check_managed(files, previous, allow_additions=True)
         with self.assertRaises(ValueError):
-            _check_managed(files, previous)
+            check_managed(files, previous)
         wake = json.loads(files[paths.config / "armed-wake.json"])
         self.assertEqual(
             wake["argv"], [str(final / "bin/dispatch-headless"), str(headless)]
@@ -440,10 +440,10 @@ class SetupTests(unittest.TestCase):
         unmanaged.write_text("{}")
         unmanaged.chmod(0o600)
         with self.assertRaises(ValueError):
-            _check_managed(files, previous, allow_additions=True)
+            check_managed(files, previous, allow_additions=True)
 
     def test_linux_poller_selected_only_by_private_config(self) -> None:
-        from dispatch_core.setup import _service_files
+        from dispatch_core.setup import managed_files
 
         paths = layout(self.home, "linux")
         for directory in (paths.config, paths.state, paths.service, paths.data):
@@ -454,17 +454,17 @@ class SetupTests(unittest.TestCase):
         final = paths.data / "versions" / ("b" * 64)
         run = paths.service / "run"
         python = paths.data / "venv/bin/python"
-        baseline = _service_files(self.home, "linux", paths, python, final)[run]
+        baseline = managed_files(self.home, "linux", paths, python, final)[run]
         self.assertIn(b"worker --serve", baseline)
         poller = paths.config / "poller.json"
         poller.write_text("{}")
         poller.chmod(0o600)
-        selected = _service_files(self.home, "linux", paths, python, final)[run]
+        selected = managed_files(self.home, "linux", paths, python, final)[run]
         self.assertIn(b"-m dispatch_core.poller --config", selected)
         self.assertNotIn(b"worker --serve", selected)
         poller.chmod(0o644)
         with self.assertRaises(ValueError):
-            _service_files(self.home, "linux", paths, python, final)
+            managed_files(self.home, "linux", paths, python, final)
 
     def test_installer_lock_excludes_second_owner(self) -> None:
         from dispatch_core.setup import installation_lock

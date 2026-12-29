@@ -137,7 +137,7 @@ def _scratch_capable() -> bool:
         return False
 
 
-def _check_parameters(path: Path, expected: bytes, identity: tuple[int, int]) -> None:
+def check_parameters(path: Path, expected: bytes, identity: tuple[int, int]) -> None:
     before = path.lstat()
     if (
         not stat.S_ISREG(before.st_mode)
@@ -173,7 +173,7 @@ def _check_optional_parameters(
         return
     if expected is None or identity is None:
         raise ValueError("missing routed parameter identity")
-    _check_parameters(path, expected, identity)
+    check_parameters(path, expected, identity)
 
 
 class _RoutedFailure(Exception):
