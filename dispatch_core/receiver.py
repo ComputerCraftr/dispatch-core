@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .cli import _pairs, enqueue_bound
+from .completion import assignment, completion
 from .receipt_keys import derive
 from .transport import Handler, Intake
 
@@ -37,6 +38,23 @@ def _confirmed(rule: dict[str, Any]) -> None:
 
 
 def handler(rule: dict[str, Any], key: bytes) -> Handler:
+    if rule["kind"] == "pull":
+        return assignment(
+            Path(rule["journal"]),
+            rule["target"],
+            rule["binding"],
+            rule["ticket"],
+            rule["expected"],
+            key,
+        )
+    if rule["kind"] == "completion":
+        return completion(
+            Path(rule["journal"]),
+            rule["task"],
+            rule["generation"],
+            rule["expected"],
+            key,
+        )
     replay = rule["kind"] == "replay"
     if replay:
         _confirmed(rule)
@@ -104,7 +122,23 @@ def serve(config_path: Path) -> None:
         cfg["peer_pin"],
         domain=bytes.fromhex(cfg.get("domain_hex", b"dispatch-ecdh-v1\0".hex())),
     )
-    handlers = tuple(handler(rule, key) for rule in cfg["rules"])
+    handlers = tuple(
+        handler(
+            rule,
+            derive(
+                Path(cfg["openssl"]),
+                private,
+                cert,
+                ca,
+                cfg["local_pin"],
+                cfg["peer_pin"],
+                domain=bytes.fromhex(rule["domain_hex"]),
+            )
+            if rule["kind"] == "replay" and "domain_hex" in rule
+            else key,
+        )
+        for rule in cfg["rules"]
+    )
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.minimum_version = ssl.TLSVersion.TLSv1_3
     tls.verify_mode = ssl.CERT_REQUIRED

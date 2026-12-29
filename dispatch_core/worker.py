@@ -227,7 +227,9 @@ class Worker:
                 (task, callback, payload, priority, resource_data),
             )
 
-    def _claim(self) -> tuple[Claim, str, bytes] | None:
+    def _claim(
+        self, expected_task: str | None = None
+    ) -> tuple[Claim, str, bytes] | None:
         pid, start, boot = _identity()
         with self._db() as db:
             active = db.execute(
@@ -243,6 +245,8 @@ class Worker:
                 needed = _decode_resources(raw)
                 if not _fits(self.budget, used, needed):
                     continue
+                if expected_task is not None and task != expected_task:
+                    return None
                 if callback not in self.callbacks:
                     raise ValueError("queued callback is not registered")
                 claim = Claim(task, epoch + 1, secrets.token_hex(24), pid, start, boot)
@@ -297,9 +301,9 @@ class Worker:
             if not receipts.accept(db, claim.task, claim.nonce, "result", output):
                 raise ValueError("required result gate is incomplete")
 
-    def run_once(self) -> Claim | None:
+    def run_once(self, *, expected_task: str | None = None) -> Claim | None:
         """Execute one callback on this thread for main-thread supervisors."""
-        claimed = self._claim()
+        claimed = self._claim(expected_task)
         if claimed is None:
             return None
         claim, name, payload = claimed

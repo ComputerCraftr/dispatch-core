@@ -91,3 +91,36 @@ and `ack_hex` to re-acknowledge a previously consumed packet. It cannot
 authorize a new job. The optional `domain_hex` selects the original key
 derivation domain for dedicated replay listeners. Keep all host settings and
 credentials outside the checkout.
+
+## Outbound-only worker
+
+This mode supports a bounded job whose validated output digest is known
+in advance. Give each assignment a fresh 64-character random lowercase hex
+ticket. Keep the local journal, spool and worker queue on private durable
+storage. A task ID binds the ticket, target, exact target policy digest
+and expected SHA-256 of the validator output including any final newline.
+
+Configure an intake rule with `kind` set to `pull`, `journal` set to the
+absolute owner journal path, and `target`, `binding`, `ticket`, `expected`
+as above. Start the receiver, then register the request on the owner.
+
+```sh
+python3 -B -m dispatch_core.remote submit --journal "$OWNER/dispatch.sqlite" \
+  --binding "$BINDING" --target "$TARGET" --ticket "$TICKET" --expected "$EXPECTED"
+```
+
+The peer uses its own private TLS client configuration, trusted target
+manifest and dedicated spool. It needs no listening socket.
+
+```sh
+python3 -B -m dispatch_core.remote pull --worker "$WORKER_CONFIG" \
+  --config "$CLIENT_CONFIG" --name "$SERVER_NAME" --spool "$SPOOL" \
+  --target "$TARGET" --ticket "$TICKET" --expected "$EXPECTED"
+```
+
+The signed pull acknowledgement allows the exact worker task. It is not
+completion evidence. The [sender](sender.md) delivers the validated result,
+and the owner commits the matching receipt and pending event together before
+returning a different acknowledgement. Reuse the same durable worker root and
+spool for retries. If either is lost, stop and reconcile before retrying.
+The [consumer](wake.md) must separately acknowledge the exact event.
