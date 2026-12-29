@@ -380,7 +380,7 @@ def reconcile_expired(
         return False
 
 
-def _run_offers(
+def run_offers(
     config: Path,
     settings: Settings,
     journal: Path,
@@ -492,7 +492,7 @@ def _loop(config: Path, settings: Settings) -> None:
                     del children[task]
             offers = pending(journal)
             worker = cli.start_worker(settings.worker_config)
-            _run_offers(
+            run_offers(
                 config, settings, journal, worker, offers, children, beats, fatal
             )
             busy = {offer.lane for offer in offers}

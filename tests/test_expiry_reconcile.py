@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -53,15 +54,23 @@ class ExpiryTests(unittest.TestCase):
         task = routing.identity(lane, ticket, self.binding, self.params)
         offer = routing.Offer(lane, ticket, task, self.binding, self.params)
         routing.queue(self.journal, offer, "policy")
-        request = routing.Demand(
-            self.peer,
-            {lane: self.binding},
-            {lane: routing.digest(routing.encode([1, 1, 1, 30]))},
-            (3, 3, 3),
-            1,
+        packet = routing.POLL + routing.encode(
+            {
+                "nonce": os.urandom(32).hex(),
+                "worker": self.peer,
+                "lanes": [lane],
+                "bindings": [self.binding],
+                "limits": [routing.digest(routing.encode([1, 1, 1, 30]))],
+                "capacity": [3, 3, 3],
+                "slots": 1,
+            }
         )
         with patch("dispatch_core.routing.time.time_ns", return_value=self.start):
-            return routing.parse_offer(routing._select(self.journal, request))
+            reply = self.handler(packet)
+        self.assertEqual(
+            reply[:32], hmac.digest(self.key, packet + reply[32:], "sha256")
+        )
+        return routing.parse_offer(reply[32:])
 
     def expire_only_old(self, active: routing.Offer) -> None:
         body = routing.encode(
@@ -71,7 +80,11 @@ class ExpiryTests(unittest.TestCase):
             "dispatch_core.routing.time.time_ns",
             return_value=self.start + 30_000_000_000,
         ):
-            routing._renew(self.journal, self.lanes, self.peer, body)
+            packet = routing.HEARTBEAT + body
+            self.assertEqual(
+                self.handler(packet),
+                hmac.digest(self.key, routing.HEARTBEAT + packet, "sha256"),
+            )
         with patch(
             "dispatch_core.routing.time.time_ns",
             return_value=self.start + 46_000_000_000,
@@ -135,7 +148,7 @@ class ExpiryTests(unittest.TestCase):
             ),
             patch("dispatch_core.poller.subprocess.Popen") as spawn,
         ):
-            poller._run_offers(
+            poller.run_offers(
                 self.root / "config",
                 settings,
                 self.root / "poller",
@@ -152,7 +165,7 @@ class ExpiryTests(unittest.TestCase):
             patch("dispatch_core.poller.deliver", return_value=True),
             patch("dispatch_core.poller.routing.lease_status") as status,
         ):
-            poller._run_offers(
+            poller.run_offers(
                 self.root / "config",
                 settings,
                 self.root / "poller",
@@ -268,7 +281,14 @@ class ExpiryTests(unittest.TestCase):
         root = self.root / "worker"
         root.mkdir(mode=0o700)
         budget = Budget(max_jobs=2, cpu=2, memory=2, disk=2)
-        worker = Worker(root, {self.binding: lambda p, _c: p}, budget=budget)
+        release = threading.Event()
+
+        def hold(payload: bytes, _claim: object) -> bytes:
+            if not release.wait(30):
+                raise TimeoutError("test callback did not release")
+            return payload
+
+        worker = Worker(root, {self.binding: hold}, budget=budget)
         for offer in (dead, live):
             payload = json.dumps(
                 {
@@ -292,9 +312,12 @@ class ExpiryTests(unittest.TestCase):
         dead_claim = worker.held_claim(dead.task)
         self.assertIsNotNone(dead_claim)
         self.assertIn(dead.task, owner.stdout)
-        live_claim_tuple = worker._claim(expected_task=live.task)
-        assert live_claim_tuple is not None
-        live_claim = live_claim_tuple[0]
+        running = worker.start_once()
+        assert running is not None
+        live_claim, thread = running
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(release.set)
+        self.assertEqual(live_claim.task, live.task)
         config = self.root / "poller.json"
         config.write_text(
             json.dumps({"local_pin": self.peer, "server_name": "fixture"})
@@ -351,3 +374,7 @@ class ExpiryTests(unittest.TestCase):
             )
         self.assertEqual(worker.result(dead.task), ("expired", None))
         self.assertEqual(worker.result(live.task), ("running", None))
+        release.set()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(worker.result(live.task)[0], "qualified")

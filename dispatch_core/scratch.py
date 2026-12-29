@@ -380,13 +380,16 @@ def verify_tree_retired(root: Path, claim: Claim) -> None:
     ):
         raise ValueError("invalid tree retirement evidence")
     raw = path.read_bytes()
-    value = json.loads(raw)
+    from .fields import fields, pairs
+
+    value = fields(
+        json.loads(raw, object_pairs_hook=pairs),
+        {"schema", "claim", "scratch_sha256", "groups"},
+    )
     if (
-        not isinstance(value, dict)
-        or set(value) != {"schema", "claim", "scratch_sha256", "groups"}
+        type(value["groups"]) is not int
         or value["schema"] != "dispatch-tree-retired-v1"
         or value["claim"] != asdict(claim)
-        or type(value["groups"]) is not int
         or not 1 <= value["groups"] <= 2
         or not isinstance(value["scratch_sha256"], str)
         or re.fullmatch(r"[a-f0-9]{64}", value["scratch_sha256"]) is None
