@@ -202,7 +202,7 @@ class ScratchRetirementTests(unittest.TestCase):
         ):
             recover = cast(
                 Callable[[Path, dict[str, object]], list[dict[str, object]]],
-                vars(scheduler)["_recover"],
+                scheduler.recover_entries,
             )
             recover(self.parent, state)
             self.assertEqual(state["entries"], [entry])
@@ -214,7 +214,7 @@ class ScratchRetirementTests(unittest.TestCase):
         ):
             recover = cast(
                 Callable[[Path, dict[str, object]], list[dict[str, object]]],
-                vars(scheduler)["_recover"],
+                scheduler.recover_entries,
             )
             recover(self.parent, state)
             self.assertEqual(state["entries"], [])
@@ -499,7 +499,7 @@ class ScratchRetirementTests(unittest.TestCase):
         ):
             recover = cast(
                 Callable[[Path, dict[str, object]], list[dict[str, object]]],
-                vars(scheduler)["_recover"],
+                scheduler.recover_entries,
             )
             recover(self.parent, state)
         self.assertEqual(state["entries"], [])
@@ -573,7 +573,7 @@ class ScratchRetirementTests(unittest.TestCase):
         ):
             recover = cast(
                 Callable[[Path, dict[str, object]], list[dict[str, object]]],
-                vars(scheduler)["_recover"],
+                scheduler.recover_entries,
             )
             recover(self.parent, state)
         self.assertEqual(state["entries"], [entry])
