@@ -192,9 +192,12 @@ from dispatch_core.worker import Worker\nfrom dispatch_core import cli, scratch\
             with patch("dispatch_core.scratch.shutil.rmtree", side_effect=interrupted):
                 with self.assertRaises(OSError):
                     scratch.retire(root, claim, directory, record)
+            self.assertEqual(scratch.sweep_verified(worker), (0, 1))
             self.assertTrue(record.with_suffix(".intent").exists())
             self.assertFalse(record.with_suffix(".retired").exists())
-            scratch.retire(root, claim, directory, record)
+            with patch("dispatch_core.worker.os.kill", side_effect=ProcessLookupError):
+                self.assertEqual(scratch.sweep_verified(worker), (1, 0))
+            self.assertEqual(worker.result("one"), ("running", None))
             self.assertTrue(record.with_suffix(".retired").exists())
             self.assertFalse(record.exists())
 

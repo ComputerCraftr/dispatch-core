@@ -237,8 +237,24 @@ def retry_retired(
     worker.retry(claim, verify_retired=checked)
 
 
-def sweep_verified(worker: Worker, verify: Callable[[Claim], bool]) -> tuple[int, int]:
-    """Attempt startup recovery only with caller-supplied independent authority.
+def _resume(worker: Worker, claim: Claim, directory: Path, record: Path) -> None:
+    """Require the prior supervisor's durable retirement decision before cleanup."""
+    intent = record.with_suffix(".intent")
+    info = intent.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size != 65:
+        raise ValueError("no durable retirement decision")
+    if (
+        intent.read_bytes()
+        != hashlib.sha256(record.read_bytes()).hexdigest().encode() + b"\n"
+    ):
+        raise ValueError("retirement decision mismatch")
+    retire(worker.root, claim, directory, record)
+
+
+def sweep_verified(
+    worker: Worker, verify: Callable[[Claim], bool] | None = None
+) -> tuple[int, int]:
+    """Finish interrupted retirements. Only an external verifier can authorize retry.
 
     Unknown, stale, live and malformed journals remain held. A caller must
     authenticate its verifier and synchronize other same-UID scratch writers.
@@ -287,7 +303,11 @@ def sweep_verified(worker: Worker, verify: Callable[[Claim], bool]) -> tuple[int
                 cast(str, fields["start"]),
                 cast(str, fields["boot"]),
             )
-            retry_retired(worker, claim, Path(path), record, verify)
+            if verify is None:
+                with worker.retirement_fence(claim):
+                    _resume(worker, claim, Path(path), record)
+            else:
+                retry_retired(worker, claim, Path(path), record, verify)
             retired += 1
         except (OSError, ValueError, TypeError, KeyError):
             held += 1

@@ -263,6 +263,14 @@ def configured_worker(config_path: Path) -> Worker:
     return _configured(config_path)[0]
 
 
+def start_worker(config_path: Path) -> Worker:
+    """Resume committed cleanup before starting worker execution."""
+    worker = configured_worker(config_path)
+    if (worker.root / "scratch-records").exists():
+        scratch.sweep_verified(worker)
+    return worker
+
+
 def enqueue_target(config_path: Path, target: str, argv: tuple[str, ...]) -> str:
     """Queue only an exact registered command, without running it."""
     worker, targets = _configured(config_path)
@@ -330,7 +338,7 @@ def serve_worker(config_path: Path, *, idle_seconds: float = 0.25) -> None:
     try:
         for sig in previous:
             signal.signal(sig, stop)
-        worker = configured_worker(config_path)
+        worker = start_worker(config_path)
         while not _service_stop.is_set():
             if worker.run_once() is None:
                 _service_stop.wait(idle_seconds)
@@ -378,7 +386,7 @@ def main() -> None:
         if args.serve:
             serve_worker(args.config)
         else:
-            claim = configured_worker(args.config).run_once()
+            claim = start_worker(args.config).run_once()
             print(json.dumps({"task": claim.task if claim else None}))
     else:
         receiver = importlib.import_module(f"{__package__}.receiver")

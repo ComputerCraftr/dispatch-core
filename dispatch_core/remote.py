@@ -23,7 +23,7 @@ def pull(
     task = hashlib.sha256(packet).hexdigest()
     sender.send_packet(config, packet, completion.PULL_ACK, spool, name)
     cli.enqueue_bound(worker, target, binding, task_id=task)
-    service = cli.configured_worker(worker)
+    service = cli.start_worker(worker)
     phase, _ = service.result(task)
     if phase == "queued":
         service.run_once(expected_task=task)

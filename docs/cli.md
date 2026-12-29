@@ -69,6 +69,22 @@ work remains held; it is not automatically retried. If a user-installed
 launchd job owns a worker, remove the job with `launchctl bootout` and verify
 its process tree has retired before deciding how to recover the claim.
 
+### Task scratch and recovery
+
+An exclusive Linux worker with child adoption available gives each claim a
+private temporary directory outside the command tree. Both the command and
+validator receive it through `TMPDIR`, `TMP` and `TEMP`. Other platforms keep
+the output-only policy. A process group alone cannot establish whether a
+detached child still has a file open.
+
+After verified tree retirement the worker records a durable cleanup intent.
+At startup it can finish an interrupted deletion for the same dead owner and
+claim generation. Cleanup never authorizes another execution. Without a
+matching intent, retain the directory and claim until an independent supervisor
+can verify retirement. Only use `scratch.sweep_verified(worker, verifier)`
+when that supervisor also authorizes retry. The verifier runs under a write
+transaction and must not reenter the journal.
+
 ## Private receipt and task intake
 
 Use `python3 -B -m dispatch_core.cli --config /absolute/private/intake.json receive`.

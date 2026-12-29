@@ -330,11 +330,9 @@ class Worker:
         thread.start()
         return claim, thread
 
-    def retry(self, claim: Claim, *, verify_retired: Callable[[Claim], bool]) -> None:
-        """Fence a dead claim through verification and requeue in one transaction.
-
-        The independent verifier must not reenter this journal.
-        """
+    @contextmanager
+    def retirement_fence(self, claim: Claim) -> Generator[sqlite3.Connection]:
+        """Keep the exact dead-owner generation stable during retirement."""
         if type(claim.pid) is not int or claim.pid <= 1:
             raise ValueError("invalid owner PID")
         with self._db() as db:
@@ -349,6 +347,14 @@ class Worker:
                 raise ValueError("owner state unknown") from error
             else:
                 raise ValueError("owner remains live or identity is uncertain")
+            yield db
+
+    def retry(self, claim: Claim, *, verify_retired: Callable[[Claim], bool]) -> None:
+        """Fence a dead claim through verification and requeue in one transaction.
+
+        The independent verifier must not reenter this journal.
+        """
+        with self.retirement_fence(claim) as db:
             if verify_retired(claim) is not True:
                 raise ValueError("retirement not verified")
             db.execute(
