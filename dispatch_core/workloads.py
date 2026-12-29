@@ -105,26 +105,30 @@ def _binary_digest(executable: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _implementation(runtime: Path, template: tuple[str, ...]) -> str:
-    if template[1:3] != ("-IB", "-m"):
-        return "direct"
+def installed_digest(package: str) -> str:
+    """Fingerprint a canonical package in this isolated installed runtime."""
     if (
-        len(template) < 4
+        not package.isidentifier()
         or not sys.flags.isolated
         or sys.prefix == sys.base_prefix
-        or runtime != Path(sys.executable)
     ):
-        raise ValueError("module capabilities require this installed isolated runtime")
-    package = template[3].split(".")[0]
-    if not package.isidentifier():
-        raise ValueError("invalid module name")
+        raise ValueError("package measurement requires an isolated installed runtime")
     root = Path(sysconfig.get_path("purelib")) / package
     if root.resolve(strict=True) != root or not (root / "__init__.py").is_file():
         raise ValueError("installed capability package required")
-    sources = {
-        p.relative_to(root).as_posix(): _binary_digest(p) for p in root.rglob("*.py")
-    }
+    files = list(root.rglob("*.py"))
+    if any(p.resolve(strict=True) != p or not p.is_file() for p in files):
+        raise ValueError("noncanonical installed package source")
+    sources = {p.relative_to(root).as_posix(): _binary_digest(p) for p in files}
     return fingerprint(sources)
+
+
+def _implementation(runtime: Path, template: tuple[str, ...]) -> str:
+    if template[1:3] != ("-IB", "-m"):
+        return "direct"
+    if len(template) < 4 or runtime != Path(sys.executable):
+        raise ValueError("module capabilities require this installed isolated runtime")
+    return installed_digest(template[3].split(".")[0])
 
 
 def capability_digest(
@@ -133,16 +137,171 @@ def capability_digest(
     """Bind command shapes, workspace identity and actual installed implementations."""
     if project.resolve(strict=True) != project or not project.is_dir():
         raise ValueError("noncanonical project path")
+    return _capability_fingerprint(
+        templates,
+        hashlib.sha256(str(project).encode()).hexdigest(),
+        _binary_digest(runtime),
+        {k: _implementation(runtime, strings(v)) for k, v in templates.items()},
+    )
+
+
+def _capability_fingerprint(
+    templates: Mapping[str, object],
+    project: str,
+    runtime: str,
+    implementations: Mapping[str, str],
+) -> str:
     return fingerprint(
         {
             "commands": dict(templates),
-            "project": hashlib.sha256(str(project).encode()).hexdigest(),
-            "runtime": _binary_digest(runtime),
-            "implementations": {
-                k: _implementation(runtime, strings(v)) for k, v in templates.items()
-            },
+            "project": project,
+            "runtime": runtime,
+            "implementations": dict(implementations),
         }
     )
+
+
+def _renew_contract(value: object, *, executor: bool) -> dict[str, Any]:
+    keys = {
+        "schema",
+        "lane",
+        "revision",
+        "capability",
+        "inputs",
+        "caps",
+        "priority",
+        "exclusive",
+        "producer",
+    }
+    if executor:
+        keys.add("executor")
+    if isinstance(value, dict) and "source_mode" in value:
+        keys.add("source_mode")
+    data = fields(value, keys)
+    if (
+        data["schema"] != "dispatch-workload-v1"
+        or not isinstance(data["lane"], str)
+        or not re.fullmatch("[a-z][a-z0-9-]{0,60}", data["lane"])
+        or type(data["revision"]) is not int
+        or data["revision"] < 1
+        or not isinstance(data["capability"], str)
+        or not re.fullmatch("[a-z][a-z0-9-]{0,60}-v[0-9]+", data["capability"])
+        or data.get("source_mode", "current") not in ("current", "verified-history")
+        or ("source_mode" in data and data["source_mode"] != "verified-history")
+        or type(data["priority"]) is not int
+        or not 0 <= data["priority"] <= 1000
+        or any(
+            not isinstance(data[k], str) or not re.fullmatch("[a-f0-9]{64}", data[k])
+            for k in ({"producer", "executor"} if executor else {"producer"})
+        )
+    ):
+        raise ValueError("invalid renewal contract")
+    _inputs(data["inputs"])
+    caps = fields(data["caps"], {"cpu", "memory", "disk", "timeout"})
+    if (
+        any(type(v) is not int or not 0 < v < 2**63 for v in caps.values())
+        or caps["timeout"] > 86400
+    ):
+        raise ValueError("invalid renewal caps")
+    Resources(caps["cpu"], caps["memory"], caps["disk"], strings(data["exclusive"]))
+    return data
+
+
+def verify_renewal(
+    previous: dict[str, Any], policy: dict[str, Any], report: dict[str, Any], peer: str
+) -> dict[str, Any]:
+    """Verify a trusted fresh report against an explicitly preapproved renewal."""
+    old = _renew_contract(previous, executor=True)
+    rules = fields(
+        policy,
+        {"peer", "previous_package", "package", "release", "templates", "contract"},
+    )
+    measured = fields(report, {"peer", "release", "project", "runtime", "package"})
+    new = _renew_contract(rules["contract"], executor=False)
+    hashes = [
+        peer,
+        rules["peer"],
+        rules["previous_package"],
+        rules["package"],
+        rules["release"],
+        *measured.values(),
+    ]
+    if any(
+        not isinstance(v, str) or not re.fullmatch("[a-f0-9]{64}", v) for v in hashes
+    ):
+        raise ValueError("invalid renewal measurement")
+    if (
+        peer != rules["peer"]
+        or peer != measured["peer"]
+        or rules["release"] != measured["release"]
+        or rules["package"] != measured["package"]
+        or rules["package"] == rules["previous_package"]
+    ):
+        raise ValueError("renewal identity mismatch")
+    if (
+        any(
+            old.get(k) != new.get(k)
+            for k in (
+                "schema",
+                "lane",
+                "capability",
+                "caps",
+                "priority",
+                "exclusive",
+            )
+        )
+        or new["revision"] != old["revision"] + 1
+    ):
+        raise ValueError("renewal contract changed")
+    if (old.get("source_mode"), new.get("source_mode")) not in (
+        (None, None),
+        (None, "verified-history"),
+        ("verified-history", "verified-history"),
+    ):
+        raise ValueError("renewal source mode changed")
+    old_inputs, new_inputs = _inputs(old["inputs"]), _inputs(new["inputs"])
+    if (
+        not {"origin", "anchor", "selection"} <= old_inputs.keys()
+        or old_inputs.keys() != new_inputs.keys()
+        or any(old_inputs[k] != new_inputs[k] for k in old_inputs if k != "selection")
+    ):
+        raise ValueError("renewal inputs changed")
+    templates = fields(rules["templates"], {"argv", "validator"})
+    packages: set[str] = set()
+    for template in templates.values():
+        parts = strings(template)
+        if (
+            len(parts) < 4
+            or parts[:3] != ("{runtime}", "-IB", "-m")
+            or any(not part.isidentifier() for part in parts[3].split("."))
+            or "." not in parts[3]
+        ):
+            raise ValueError("unbound renewal implementation")
+        packages.add(parts[3].split(".")[0])
+        for inputs in (old_inputs, new_inputs):
+            _expand(
+                template,
+                {
+                    **inputs,
+                    "runtime": "/trusted/runtime",
+                    "project": "/trusted/project",
+                },
+            )
+
+    if len(packages) != 1:
+        raise ValueError("executor packages differ")
+
+    def identity(package: str) -> str:
+        return _capability_fingerprint(
+            templates,
+            measured["project"],
+            measured["runtime"],
+            {k: package for k in templates},
+        )
+
+    if identity(rules["previous_package"]) != old["executor"]:
+        raise ValueError("previous executor mismatch")
+    return {**new, "executor": identity(rules["package"])}
 
 
 def resolve(lane: str, value: object, *, producer: bool) -> dict[str, Any]:

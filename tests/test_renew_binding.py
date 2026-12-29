@@ -1,0 +1,172 @@
+# SPDX-License-Identifier: BSD-3-Clause
+"""Pure renewal authority and measurement controls."""
+
+import copy
+import hashlib
+import json
+import unittest
+from typing import Any
+
+from dispatch_core.workloads import verify_renewal
+
+
+def digest(value: object) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+class RenewalTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.templates: dict[str, list[str]] = {
+            "argv": [
+                "{runtime}",
+                "-IB",
+                "-m",
+                "example.source",
+                "{project}",
+                "{origin}",
+                "{anchor}",
+                "{selection}",
+            ],
+            "validator": [
+                "{runtime}",
+                "-IB",
+                "-m",
+                "example.source",
+                "{project}",
+                "{origin}",
+                "{anchor}",
+                "{selection}",
+                "{output}",
+            ],
+        }
+        self.report: dict[str, Any] = {
+            "peer": "a" * 64,
+            "release": "b" * 64,
+            "project": "c" * 64,
+            "runtime": "d" * 64,
+            "package": "e" * 64,
+        }
+        self.old_package = "f" * 64
+        self.old: dict[str, Any] = {
+            "schema": "dispatch-workload-v1",
+            "lane": "unit",
+            "revision": 2,
+            "capability": "unit-v1",
+            "inputs": {"origin": "origin", "anchor": "anchor", "selection": "old"},
+            "caps": {"cpu": 1, "memory": 42, "disk": 42, "timeout": 10},
+            "priority": 1,
+            "exclusive": [],
+            "producer": "1" * 64,
+            "executor": self.executor(self.old_package),
+        }
+        new = copy.deepcopy(self.old)
+        del new["executor"]
+        new["revision"] = 3
+        new["inputs"]["selection"] = "new"
+        new["source_mode"] = "verified-history"
+        self.policy: dict[str, Any] = {
+            "peer": "a" * 64,
+            "previous_package": self.old_package,
+            "package": "e" * 64,
+            "release": "b" * 64,
+            "templates": self.templates,
+            "contract": new,
+        }
+
+    def executor(self, package: str) -> str:
+        return digest(
+            {
+                "commands": self.templates,
+                "project": self.report["project"],
+                "runtime": self.report["runtime"],
+                "implementations": {key: package for key in self.templates},
+            }
+        )
+
+    def test_positive_and_explicit_history_rollout(self) -> None:
+        result = verify_renewal(self.old, self.policy, self.report, "a" * 64)
+        self.assertEqual(result["executor"], self.executor("e" * 64))
+        self.assertEqual(result["inputs"]["selection"], "new")
+        self.assertEqual(result["source_mode"], "verified-history")
+        self.assertNotIn("executor", self.policy["contract"])
+
+    def test_identity_and_authority_refusals(self) -> None:
+        for field in ("peer", "release", "project", "runtime", "package"):
+            report = dict(self.report, **{field: "9" * 64})
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verify_renewal(self.old, self.policy, report, "a" * 64)
+        for field, value in (
+            ("previous_package", "e" * 64),
+            ("peer", "bad"),
+            ("release", "B" * 64),
+        ):
+            policy = dict(self.policy, **{field: value})
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verify_renewal(self.old, policy, self.report, "a" * 64)
+
+    def test_contract_and_template_refusals(self) -> None:
+        for field, value in (
+            ("lane", "other"),
+            ("revision", 4),
+            ("priority", 2),
+            ("exclusive", ["other"]),
+            ("caps", {"cpu": 2, "memory": 42, "disk": 42, "timeout": 10}),
+            ("capability", "other-v1"),
+            ("inputs", {"origin": "other", "anchor": "anchor", "selection": "new"}),
+        ):
+            policy = copy.deepcopy(self.policy)
+            policy["contract"][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verify_renewal(self.old, policy, self.report, "a" * 64)
+        policy = copy.deepcopy(self.policy)
+        policy["templates"]["argv"][3] = "other.source"
+        with self.assertRaises(ValueError):
+            verify_renewal(self.old, policy, self.report, "a" * 64)
+        old = copy.deepcopy(self.old)
+        old["source_mode"] = "verified-history"
+        policy = copy.deepcopy(self.policy)
+        del policy["contract"]["source_mode"]
+        with self.assertRaises(ValueError):
+            verify_renewal(old, policy, self.report, "a" * 64)
+
+
+class InstalledDigestTests(unittest.TestCase):
+    def test_package_identity_and_symlink_refusal(self) -> None:
+        import sys
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from dispatch_core.workloads import installed_digest
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            package = root / "example"
+            package.mkdir()
+            (package / "__init__.py").write_text("value = 1\n")
+            flags = {
+                name: getattr(sys.flags, name)
+                for name in dir(sys.flags)
+                if not name.startswith("_")
+            }
+            flags["isolated"] = 1
+            with (
+                patch("dispatch_core.workloads.sys.flags", SimpleNamespace(**flags)),
+                patch("dispatch_core.workloads.sys.prefix", "venv"),
+                patch("dispatch_core.workloads.sys.base_prefix", "base"),
+                patch(
+                    "dispatch_core.workloads.sysconfig.get_path", return_value=str(root)
+                ),
+            ):
+                self.assertEqual(
+                    installed_digest("example"),
+                    digest({"__init__.py": hashlib.sha256(b"value = 1\n").hexdigest()}),
+                )
+                outside = root / "outside.py"
+                outside.write_text("outside\n")
+                (package / "link.py").symlink_to(outside)
+                with self.assertRaises(ValueError):
+                    installed_digest("example")
