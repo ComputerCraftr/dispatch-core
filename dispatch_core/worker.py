@@ -1,27 +1,71 @@
 # SPDX-License-Identifier: BSD-3-Clause
-"""Durable single-slot callback worker; no automatic recovery of uncertain work.
+"""Priority FIFO, resource-fit callback admission with conservative recovery.
 
-Callbacks are registered locally by trusted code. They must retire their own
-children before returning; a dead claimant alone is not proof those children
-are gone. Explicit retry requires independent retirement verification.
+Callbacks are local trusted code. They must independently retire descendants
+before returning. An uncertain or failed owner retains its reservation until
+an independently verified retirement; queued work does not expire.
 """
 
 from __future__ import annotations
 
-import hashlib
+import json
 import os
 import secrets
 import sqlite3
 import stat
+import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
+
+from . import database, receipts
 
 MAX_INPUT = 65_536
 MAX_OUTPUT = 1_048_576
+
+
+def _positive(value: int) -> bool:
+    return type(value) is int and 0 < value <= 2**60
+
+
+@dataclass(frozen=True)
+class Budget:
+    max_jobs: int = 1
+    cpu: int = 1
+    memory: int = 2**60
+    disk: int = 2**60
+
+    def __post_init__(self) -> None:
+        if not all(
+            _positive(x) for x in (self.max_jobs, self.cpu, self.memory, self.disk)
+        ):
+            raise ValueError("invalid immutable resource budget")
+
+
+@dataclass(frozen=True)
+class Resources:
+    """Typed charges and exact, caller-defined mutually exclusive resource IDs."""
+
+    cpu: int = 1
+    memory: int = 1
+    disk: int = 1
+    exclusive: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if (
+            not all(_positive(x) for x in (self.cpu, self.memory, self.disk))
+            or type(self.exclusive) is not tuple
+            or len(self.exclusive) > 128
+            or tuple(sorted(set(self.exclusive))) != self.exclusive
+            or any(
+                not isinstance(x, str) or not x or len(x) > 256 or "\0" in x
+                for x in self.exclusive
+            )
+        ):
+            raise ValueError("invalid resource request")
 
 
 @dataclass(frozen=True)
@@ -30,15 +74,45 @@ class Claim:
     epoch: int
     nonce: str
     pid: int
+    start: str
+    boot: str
 
 
 Callback = Callable[[bytes, Claim], bytes]
 
 
-class Worker:
-    """A bounded FIFO in a caller-owned private directory, with one active slot."""
+def _start(pid: int) -> str:
+    if type(pid) is not int or pid <= 0:
+        raise ValueError("invalid owner PID")
+    result = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "lstart="],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+        env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+    )
+    value = " ".join(result.stdout.split())
+    if not value:
+        raise ValueError("unknown process start identity")
+    return value
 
-    def __init__(self, root: Path, callbacks: dict[str, Callback]):
+
+def _identity() -> tuple[int, str, str]:
+    pid = os.getpid()
+    return pid, _start(pid), _start(1)
+
+
+def _encode(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+class Worker:
+    """One private durable queue sharing an immutable budget across processes."""
+
+    def __init__(
+        self, root: Path, callbacks: dict[str, Callback], *, budget: Budget = Budget()
+    ):
         self.root = root.absolute()
         info = self.root.lstat()
         if (
@@ -55,13 +129,33 @@ class Worker:
             raise ValueError("invalid callback registry")
         self.callbacks = dict(callbacks)
         self.identity = (info.st_dev, info.st_ino)
+        self.budget = budget
         with self._db() as db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS work (id TEXT PRIMARY KEY, phase TEXT NOT NULL, generation TEXT, evidence TEXT)"
             )
             db.execute(
-                "CREATE TABLE IF NOT EXISTS worker_jobs (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, callback TEXT NOT NULL, input BLOB NOT NULL, epoch INTEGER NOT NULL DEFAULT 0, nonce TEXT, pid INTEGER, heartbeat INTEGER, output BLOB)"
+                "CREATE TABLE IF NOT EXISTS worker_jobs (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE REFERENCES work(id), callback TEXT NOT NULL, input BLOB NOT NULL, epoch INTEGER NOT NULL DEFAULT 0, nonce TEXT, pid INTEGER, heartbeat INTEGER, output BLOB, priority INTEGER NOT NULL DEFAULT 0, resources TEXT NOT NULL DEFAULT '', owner_start TEXT, owner_boot TEXT)"
             )
+            existing = {row[1] for row in db.execute("PRAGMA table_info(worker_jobs)")}
+            for name, spec in (
+                ("priority", "INTEGER NOT NULL DEFAULT 0"),
+                ("resources", "TEXT NOT NULL DEFAULT ''"),
+                ("owner_start", "TEXT"),
+                ("owner_boot", "TEXT"),
+            ):
+                if name not in existing:
+                    db.execute(f"ALTER TABLE worker_jobs ADD COLUMN {name} {spec}")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS worker_budget (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)"
+            )
+            value = _encode(asdict(budget))
+            db.execute("INSERT OR IGNORE INTO worker_budget VALUES (1,?)", (value,))
+            if db.execute("SELECT value FROM worker_budget WHERE id=1").fetchone() != (
+                value,
+            ):
+                raise ValueError("worker budget differs from existing queue")
+        self._ready = True
 
     @contextmanager
     def _db(self) -> Iterator[sqlite3.Connection]:
@@ -70,6 +164,7 @@ class Worker:
             (info.st_dev, info.st_ino) != self.identity
             or not stat.S_ISDIR(info.st_mode)
             or info.st_mode & 0o077
+            or info.st_uid != os.getuid()
         ):
             raise ValueError("worker directory changed")
         path = self.root / "dispatch.sqlite"
@@ -83,82 +178,107 @@ class Worker:
                 or meta.st_nlink != 1
             ):
                 raise ValueError("unsafe database")
-        db = sqlite3.connect(path, timeout=5)
-        try:
-            if db.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
-                raise ValueError("WAL unavailable")
-            db.execute("PRAGMA synchronous=FULL")
-            if db.execute("PRAGMA synchronous").fetchone() != (2,):
-                raise ValueError("FULL durability unavailable")
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                yield db
-        finally:
-            db.close()
+        with database.transaction(path) as db:
+            if getattr(self, "_ready", False) and db.execute(
+                "SELECT value FROM worker_budget WHERE id=1"
+            ).fetchone() != (_encode(asdict(self.budget)),):
+                raise ValueError("worker budget changed")
+            yield db
 
-    def enqueue(self, task: str, callback: str, payload: bytes) -> None:
-        """Add an allowlisted task once; repeated submissions must be identical."""
+    def enqueue(
+        self,
+        task: str,
+        callback: str,
+        payload: bytes,
+        *,
+        priority: int = 0,
+        resources: Resources = Resources(),
+    ) -> None:
         if (
             not isinstance(task, str)
             or not task
             or len(task) > 128
-            or "\x00" in task
+            or "\0" in task
             or callback not in self.callbacks
             or type(payload) is not bytes
             or len(payload) > MAX_INPUT
+            or type(priority) is not int
+            or not 0 <= priority <= 1000
+            or not isinstance(resources, Resources)
+            or resources.cpu > self.budget.cpu
+            or resources.memory > self.budget.memory
+            or resources.disk > self.budget.disk
         ):
             raise ValueError("invalid task")
+        resource_data = _encode(asdict(resources))
         with self._db() as db:
             row = db.execute(
-                "SELECT callback,input FROM worker_jobs WHERE id=?", (task,)
+                "SELECT callback,input,priority,resources FROM worker_jobs WHERE id=?",
+                (task,),
             ).fetchone()
             if row is not None:
-                if row != (callback, payload):
+                if row != (callback, payload, priority, resource_data):
                     raise ValueError("conflicting task")
                 return
             db.execute("INSERT INTO work VALUES (?, 'queued', NULL, NULL)", (task,))
+            receipts.require(db, task, ("result",))
             db.execute(
-                "INSERT INTO worker_jobs(id,callback,input) VALUES (?,?,?)",
-                (task, callback, payload),
+                "INSERT INTO worker_jobs(id,callback,input,priority,resources) VALUES (?,?,?,?,?)",
+                (task, callback, payload, priority, resource_data),
             )
 
     def _claim(self) -> tuple[Claim, str, bytes] | None:
+        pid, start, boot = _identity()
         with self._db() as db:
-            if db.execute(
-                "SELECT 1 FROM work JOIN worker_jobs USING(id) WHERE phase='running' LIMIT 1"
-            ).fetchone():
+            active = db.execute(
+                "SELECT resources FROM work JOIN worker_jobs USING(id) WHERE phase='running'"
+            ).fetchall()
+            if len(active) >= self.budget.max_jobs:
                 return None
-            row = db.execute(
-                "SELECT work.id,callback,input,epoch FROM work JOIN worker_jobs USING(id) WHERE phase='queued' ORDER BY seq LIMIT 1"
-            ).fetchone()
-            if row is None:
-                return None
-            task, callback, payload, epoch = row
-            if callback not in self.callbacks:
-                raise ValueError("queued callback is not registered")
-            claim = Claim(task, epoch + 1, secrets.token_hex(24), os.getpid())
-            changed = db.execute(
-                "UPDATE work SET phase='running',generation=? WHERE id=? AND phase='queued'",
-                (claim.nonce, task),
-            ).rowcount
-            if changed != 1:
-                raise ValueError("claim changed")
-            db.execute(
-                "UPDATE worker_jobs SET epoch=?,nonce=?,pid=?,heartbeat=? WHERE id=?",
-                (claim.epoch, claim.nonce, claim.pid, time.time_ns(), task),
-            )
-            return claim, callback, payload
+            used = [_decode_resources(row[0]) for row in active]
+            rows = db.execute(
+                "SELECT work.id,callback,input,epoch,resources FROM work JOIN worker_jobs USING(id) WHERE phase='queued' ORDER BY priority DESC,seq ASC"
+            ).fetchall()
+            for task, callback, payload, epoch, raw in rows:
+                needed = _decode_resources(raw)
+                if not _fits(self.budget, used, needed):
+                    continue
+                if callback not in self.callbacks:
+                    raise ValueError("queued callback is not registered")
+                claim = Claim(task, epoch + 1, secrets.token_hex(24), pid, start, boot)
+                if (
+                    db.execute(
+                        "UPDATE work SET phase='running',generation=? WHERE id=? AND phase='queued'",
+                        (claim.nonce, task),
+                    ).rowcount
+                    != 1
+                ):
+                    raise ValueError("claim changed")
+                db.execute(
+                    "UPDATE worker_jobs SET epoch=?,nonce=?,pid=?,heartbeat=?,owner_start=?,owner_boot=? WHERE id=?",
+                    (claim.epoch, claim.nonce, pid, time.time_ns(), start, boot, task),
+                )
+                return claim, callback, payload
+            return None
 
     def _fenced(self, db: sqlite3.Connection, claim: Claim) -> None:
         row = db.execute(
-            "SELECT phase,generation,epoch,nonce,pid FROM work JOIN worker_jobs USING(id) WHERE id=?",
+            "SELECT phase,generation,epoch,nonce,pid,owner_start,owner_boot FROM work JOIN worker_jobs USING(id) WHERE id=?",
             (claim.task,),
         ).fetchone()
-        if row != ("running", claim.nonce, claim.epoch, claim.nonce, claim.pid):
+        if row != (
+            "running",
+            claim.nonce,
+            claim.epoch,
+            claim.nonce,
+            claim.pid,
+            claim.start,
+            claim.boot,
+        ):
             raise ValueError("stale claim")
 
     def heartbeat(self, claim: Claim) -> None:
-        if claim.pid != os.getpid():
+        if _identity() != (claim.pid, claim.start, claim.boot):
             raise ValueError("claim belongs to another process")
         with self._db() as db:
             self._fenced(db, claim)
@@ -168,23 +288,16 @@ class Worker:
             )
 
     def _finish(self, claim: Claim, output: bytes) -> None:
-        if claim.pid != os.getpid():
+        if _identity() != (claim.pid, claim.start, claim.boot):
             raise ValueError("claim belongs to another process")
-        if type(output) is not bytes or len(output) > MAX_OUTPUT:
+        if type(output) is not bytes or not 0 < len(output) <= MAX_OUTPUT:
             raise ValueError("invalid response")
         with self._db() as db:
             self._fenced(db, claim)
-            digest = hashlib.sha256(output).hexdigest()
-            db.execute(
-                "UPDATE worker_jobs SET output=? WHERE id=?", (output, claim.task)
-            )
-            db.execute(
-                "UPDATE work SET phase='qualified',evidence=? WHERE id=?",
-                (digest, claim.task),
-            )
+            if not receipts.accept(db, claim.task, claim.nonce, "result", output):
+                raise ValueError("required result gate is incomplete")
 
     def start_once(self) -> tuple[Claim, threading.Thread] | None:
-        """Start a callback; failures retain its slot until verified recovery."""
         claimed = self._claim()
         if claimed is None:
             return None
@@ -201,11 +314,12 @@ class Worker:
         return claim, thread
 
     def retry(self, claim: Claim, *, verify_retired: Callable[[Claim], bool]) -> None:
-        """Requeue only a dead owner's matching claim with independently verified retirement."""
         if verify_retired(claim) is not True:
             raise ValueError("retirement not verified")
         with self._db() as db:
             self._fenced(db, claim)
+            if _start(1) != claim.boot:
+                raise ValueError("boot identity changed; ownership uncertain")
             try:
                 os.kill(claim.pid, 0)
             except ProcessLookupError:
@@ -219,16 +333,56 @@ class Worker:
                 (claim.task,),
             )
             db.execute(
-                "UPDATE worker_jobs SET nonce=NULL,pid=NULL,heartbeat=NULL,output=NULL WHERE id=?",
+                "UPDATE worker_jobs SET nonce=NULL,pid=NULL,heartbeat=NULL,owner_start=NULL,owner_boot=NULL,output=NULL WHERE id=?",
                 (claim.task,),
             )
 
     def result(self, task: str) -> tuple[str, bytes | None]:
+        """Read the current accepted receipt, including legacy qualified output."""
         with self._db() as db:
             row = db.execute(
-                "SELECT phase,output FROM work JOIN worker_jobs USING(id) WHERE id=?",
+                "SELECT phase,generation,output FROM work JOIN worker_jobs USING(id) WHERE id=?",
                 (task,),
             ).fetchone()
             if row is None:
                 raise ValueError("unknown task")
-            return row[0], row[1]
+            phase, generation, legacy = row
+            if phase != "qualified" or legacy is not None:
+                return phase, legacy
+            table = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='receipts'"
+            ).fetchone()
+            if table is None:
+                raise ValueError("qualified task has no receipt")
+            accepted = db.execute(
+                "SELECT payload FROM receipts WHERE task=? AND generation=? AND gate='result'",
+                (task, generation),
+            ).fetchone()
+            if accepted is None:
+                raise ValueError("qualified task has no result receipt")
+            return phase, accepted[0]
+
+
+def _decode_resources(data: str) -> Resources:
+    if not data:
+        # Pre-upgrade jobs have unknown resource claims and must hold the budget.
+        raise ValueError("legacy resource accounting is unknown")
+    item = json.loads(data)
+    if (
+        not isinstance(item, dict)
+        or set(item) != {"cpu", "memory", "disk", "exclusive"}
+        or not isinstance(item["exclusive"], list)
+    ):
+        raise ValueError("invalid persisted resources")
+    return Resources(
+        item["cpu"], item["memory"], item["disk"], tuple(item["exclusive"])
+    )
+
+
+def _fits(budget: Budget, active: list[Resources], wanted: Resources) -> bool:
+    return (
+        sum(x.cpu for x in active) + wanted.cpu <= budget.cpu
+        and sum(x.memory for x in active) + wanted.memory <= budget.memory
+        and sum(x.disk for x in active) + wanted.disk <= budget.disk
+        and not any(set(x.exclusive) & set(wanted.exclusive) for x in active)
+    )
