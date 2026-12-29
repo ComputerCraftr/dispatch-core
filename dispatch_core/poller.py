@@ -180,6 +180,57 @@ def exclusive(settings: Settings) -> Generator[None]:
         os.close(fd)
 
 
+def _drained_lane(config: Path, lane: str) -> None:
+    """Check the old binding while the operator keeps all worker admissions stopped.
+
+    The poller lock excludes other pollers only. It does not fence standalone
+    worker or enqueue processes; the operator must stop and drain those first.
+    """
+    from . import workloads
+
+    settings = cli._read_config(config)
+    local = settings["targets"].get(lane)
+    if not isinstance(local, dict):
+        raise ValueError("missing renewal lane")
+    binding = local.get("contract_sha256")
+    contract_path = local.get("contract")
+    if (
+        not isinstance(binding, str)
+        or not re.fullmatch("[0-9a-f]{64}", binding)
+        or not isinstance(contract_path, str)
+    ):
+        raise ValueError("invalid lane authority")
+    contract = setup.private_json(Path(contract_path))
+    if contract.get("lane") != lane or workloads.fingerprint(contract) != binding:
+        raise ValueError("lane authority changed")
+    root = cli._path(settings["root"])
+    info = root.lstat()
+    if (
+        root.resolve(strict=True) != root
+        or not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+    ):
+        raise ValueError("invalid worker root")
+    journal = root / "dispatch.sqlite"
+    if journal.is_symlink():
+        raise ValueError("unsafe worker journal")
+    if not journal.exists():
+        return
+    with database.transaction(journal) as db:
+        rows = db.execute(
+            "SELECT work.phase,worker_jobs.route_phase FROM worker_jobs "
+            "LEFT JOIN work ON work.id=worker_jobs.id WHERE worker_jobs.callback=?",
+            (binding,),
+        ).fetchall()
+    if any(
+        phase not in ("qualified", "failed", "expired")
+        or route not in (None, "released")
+        for phase, route in rows
+    ):
+        raise ValueError("worker lane is not drained")
+
+
 def serve(config: Path) -> None:
     """One foreground discovery PID; child claims remain durably fenced."""
     settings = read_settings(config)
@@ -192,6 +243,7 @@ def serve(config: Path) -> None:
             for lane in routing.lanes(enabled):
                 if any(item.lane == lane for item in pending(journal)):
                     raise ValueError("pending offers block capability switch")
+                _drained_lane(settings.worker_config, lane)
                 renewal.renew(config, lane)
         _loop(config, settings)
 
