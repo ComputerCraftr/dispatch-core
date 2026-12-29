@@ -292,22 +292,23 @@ class Routes(unittest.TestCase):
         (self.root / "kinds").mkdir(mode=0o700)
         lane = self.lanes[0]
         path = self.root / "kinds" / (lane + ".json")
-        exe = Path(sys.executable).resolve(strict=True)
+        exe = self.root / "probe.py"
+        exe.write_text(
+            "#!/usr/bin/python3\nimport json,sys,pathlib\n"
+            "s=pathlib.Path(__file__).with_name('source').read_text() if sys.argv[1]=='current' else sys.argv[2]\n"
+            "print(json.dumps(dict(source=s,tree='b'*40,pin='c'*40,bundle='d'*64)))\n"
+        )
+        exe.chmod(0o700)
         policy = dict(
             schema="dispatch-kind-v1",
             lane=lane,
             binding="e" * 64,
             project=str(self.root),
             caps=dict(cpu=1, memory=1024, disk=4096, timeout=self.timeout),
-            source_argv=[str(exe), "-I", "-B", str(self.root / "probe.py")],
+            source_argv=[str(exe)],
             executable_sha256=routing.digest(exe.read_bytes()),
         )
         setup.publish_file(path, routing.encode(policy), 0o600)
-        (self.root / "probe.py").write_text(
-            "import json,sys,pathlib\n"
-            "s=pathlib.Path(__file__).with_name('source').read_text() if sys.argv[1]=='current' else sys.argv[2]\n"
-            "print(json.dumps(dict(source=s,tree='b'*40,pin='c'*40,bundle='d'*64)))\n"
-        )
         return path
 
     def test_kind_across_source_changes_with_exact_capacity_and_command(self) -> None:
@@ -349,6 +350,11 @@ class Routes(unittest.TestCase):
             with self.assertRaises(ValueError):
                 kinds.submit(self.config, name)
         (self.root / "source").write_text("1" * 40)
+        probe = self.root / "probe.py"
+        probe.chmod(0o720)
+        with self.assertRaises(ValueError):
+            kinds.submit(self.config, self.lanes[0])
+        probe.chmod(0o700)
         config = setup.private_json(kind)
         for bad in (
             {"argv": ["/bin/sh"]},
