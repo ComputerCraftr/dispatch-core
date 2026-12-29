@@ -31,6 +31,10 @@ jobs:
         run: python -B -m verified_tooling.process.quality_bootstrap
       - if: runner.os == 'Linux'
         run: python -B -m verified_tooling.quality --gitlink verified_tooling
+      - if: runner.os == 'Linux'
+        run: python -I -B -m pip install --no-compile --no-deps --only-binary=:all: setuptools==84.2.1
+      - if: runner.os == 'Linux'
+        run: python -I -B tests/installed_runtime.py
       - run: python -B tests/run.py
   verdict:
     name: Required CI verdict

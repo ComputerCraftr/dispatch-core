@@ -96,8 +96,6 @@ def _target(value: object) -> dict[str, Any]:
     ):
         raise ValueError("invalid timeout or priority")
     resources = fields(data["resources"], {"cpu", "memory", "disk", "exclusive"})
-    if not isinstance(resources["exclusive"], list):
-        raise ValueError("invalid exclusive resources")
     charge = Resources(
         resources["cpu"],
         resources["memory"],
