@@ -83,6 +83,7 @@ class Routes(unittest.TestCase):
                 nonce=os.urandom(32).hex(),
                 lanes=[lane],
                 bindings=["e" * 64],
+                limits=[routing.digest(routing.encode([1, 1024, 4096, 30]))],
                 capacity=[1, 1024, 4096],
                 worker=self.peer,
                 slots=1,
@@ -153,6 +154,22 @@ class Routes(unittest.TestCase):
         with self.assertRaises(ValueError):
             approval.approved(self.config, path, submit=True)
 
+    def test_reclaim_fences_old_result_and_preserves_fifo(self) -> None:
+        lane = self.lanes[0]
+        first = self.submit(lane)
+        self.submit(lane)
+        raw = self.request(lane)
+        claim = routing.parse_offer(raw)
+        with self.assertRaisesRegex(ValueError, "retirement not proven"):
+            routing.reclaim(self.journal, claim, verify_retired=lambda _: False)
+        self.assertEqual(self.request(lane), raw)
+        routing.reclaim(self.journal, claim, verify_retired=lambda item: item == claim)
+        second = routing.parse_offer(self.request(lane))
+        self.assertEqual((second.task, second.claim_gen), (first.task, 2))
+        self.claims[first.task] = raw
+        with self.assertRaisesRegex(ValueError, "stale"):
+            self.end(first, True, b"stale result")
+
     def test_two_claims_over_mutual_tls(self) -> None:
         import socket
         import ssl
@@ -203,6 +220,10 @@ class Routes(unittest.TestCase):
                         return_value=(peer, port, client, sp, self.key),
                     ),
                     patch("dispatch_core.cli.target_binding", return_value="e" * 64),
+                    patch(
+                        "dispatch_core.cli.routed_caps",
+                        return_value=(1, 1024, 4096, 30),
+                    ),
                 ):
                     names = tuple(self.lanes)
                     self.assertIsNone(

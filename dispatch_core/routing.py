@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -152,15 +153,21 @@ def queue(journal: Path, offer: Offer, policy: str) -> None:
 class Demand:
     worker: str
     bindings: dict[str, str]
+    limits: dict[str, str]
     capacity: tuple[int, ...]
     slots: int
 
     def fits(self, offer: Offer) -> bool:
         params = json.loads(offer.parameters)
-        return self.bindings.get(offer.lane) == offer.binding and all(
-            params[name] <= available
-            for name, available in zip(
-                ("cpu", "memory", "disk"), self.capacity, strict=True
+        requested = [params[k] for k in ("cpu", "memory", "disk", "timeout")]
+        return (
+            self.bindings.get(offer.lane) == offer.binding
+            and self.limits.get(offer.lane) == digest(encode(requested))
+            and all(
+                params[name] <= available
+                for name, available in zip(
+                    ("cpu", "memory", "disk"), self.capacity, strict=True
+                )
             )
         )
 
@@ -170,7 +177,7 @@ def demand(packet: bytes, allowed: tuple[str, ...], peer: str) -> Demand:
 
     data = fields(
         json.loads(packet, object_pairs_hook=pairs),
-        {"nonce", "worker", "lanes", "bindings", "capacity", "slots"},
+        {"nonce", "worker", "lanes", "bindings", "limits", "capacity", "slots"},
     )
     names = lanes(data["lanes"])
     bindings = strings(data["bindings"])
@@ -192,6 +199,7 @@ def demand(packet: bytes, allowed: tuple[str, ...], peer: str) -> Demand:
     return Demand(
         peer,
         dict(zip(names, bindings, strict=True)),
+        dict(zip(names, strings(data["limits"]), strict=True)),
         tuple(cast(list[int], cap)),
         data["slots"],
     )
@@ -224,6 +232,24 @@ def _select(journal: Path, request: Demand) -> bytes:
                 replace(offer, worker=request.worker, claim_gen=generation + 1)
             )
     return b""
+
+
+def reclaim(
+    journal: Path, claim: Offer, *, verify_retired: Callable[[Offer], bool]
+) -> None:
+    """Require separate host retirement evidence, never infer it from elapsed time."""
+    with database.transaction(journal) as db:
+        row = db.execute(
+            """SELECT offer FROM routes JOIN work ON task=id AND ticket=generation
+           WHERE task=? AND ticket=? AND claim_gen=? AND worker=? AND phase='awaiting_remote'""",
+            (claim.task, claim.ticket, claim.claim_gen, claim.worker),
+        ).fetchone()
+        if not row or row[0] != encode_offer(replace(claim, claim_gen=0, worker="")):
+            raise ValueError("stale retirement")
+        if verify_retired(claim) is not True:
+            raise ValueError("retirement not proven")
+        db.execute("UPDATE routes SET worker=NULL WHERE task=?", (claim.task,))
+        db.execute("UPDATE work SET phase='waiting' WHERE id=?", (claim.task,))
 
 
 def _finish(journal: Path, allowed: tuple[str, ...], body: bytes, peer: str) -> None:
@@ -292,6 +318,10 @@ def discover(
             worker=cfg["local_pin"],
             slots=free_slots,
             capacity=capacity,
+            limits=[
+                digest(encode(cli.routed_caps(Path(str(cfg["worker_config"])), n)))
+                for n in lanes
+            ],
             bindings=[
                 cli.target_binding(Path(str(cfg["worker_config"])), n) for n in lanes
             ],

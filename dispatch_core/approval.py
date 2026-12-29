@@ -183,6 +183,13 @@ def advance(config: Path, item: Approval) -> None:
         require(changed.rowcount == 1)
 
 
+def submit(config: Path, task: str) -> str:
+    require(re.fullmatch("[0-9a-f]{64}", task))
+    return approved(
+        config, config.parent / "approved" / (task + ".json"), submit=True
+    ).task
+
+
 def main() -> None:
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -192,8 +199,7 @@ def main() -> None:
     config = Path(args.config)
     folder = config.parent / "approved"
     if args.task:
-        require(re.fullmatch("[0-9a-f]{64}", args.task))
-        print(approved(config, folder / (args.task + ".json"), submit=True).task)
+        print(submit(config, args.task))
         return
     failures = []
     for path in sorted(folder.glob("*.json")):
