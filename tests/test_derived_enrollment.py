@@ -21,6 +21,10 @@ from dispatch_core import (
 from verified_tooling.git_support.checkout import git_bytes
 
 
+def installed_digest(name: str) -> str:
+    return "b" * 64 if name == "dispatch_core" else "e" * 64
+
+
 class DerivedTests(unittest.TestCase):
     def setUp(self) -> None:
         self.report = {
@@ -333,9 +337,7 @@ class DerivedTests(unittest.TestCase):
                 patch.object(
                     workloads,
                     "installed_digest",
-                    side_effect=lambda name: (
-                        "b" * 64 if name == "dispatch_core" else "e" * 64
-                    ),
+                    side_effect=installed_digest,
                 ),
                 patch.object(renewal, "_exchange", return_value=contract),
                 patch.object(
@@ -357,9 +359,7 @@ class DerivedTests(unittest.TestCase):
                 patch.object(
                     workloads,
                     "installed_digest",
-                    side_effect=lambda name: (
-                        "b" * 64 if name == "dispatch_core" else "e" * 64
-                    ),
+                    side_effect=installed_digest,
                 ),
                 patch.object(renewal, "_exchange", return_value=bad),
                 self.assertRaisesRegex(ValueError, "local approval"),
