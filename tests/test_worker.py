@@ -3,15 +3,15 @@
 
 from __future__ import annotations
 
-import multiprocessing
 import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
 
 from dispatch_core.worker import Budget, Claim, Resources, Worker
 
@@ -32,26 +32,6 @@ def oversized(_payload: bytes, _claim: Claim) -> bytes:
     return b"x" * (1_048_576 + 1)
 
 
-def child(root: str, results: Any) -> None:
-    worker = Worker(Path(root), {"gate": gated, "quick": quick})
-    started = worker.start_once()
-    assert started is not None
-    claim, thread = started
-    results.put(claim)
-    thread.join()
-
-
-def concurrent_child(root: str, results: Any) -> None:
-    worker = Worker(
-        Path(root), {"gate": gated, "quick": quick}, budget=Budget(2, 2, 2, 2)
-    )
-    started = worker.start_once()
-    assert started is not None
-    claim, thread = started
-    results.put(claim)
-    thread.join()
-
-
 class WorkerTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -65,20 +45,33 @@ class WorkerTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertTrue(path.exists())
 
-    def process(self) -> tuple[Any, Any]:
-        context = multiprocessing.get_context("spawn")
-        results = context.Queue()
-        process = context.Process(target=child, args=(str(self.root), results))
-        process.start()
+    def process(
+        self, worker: Worker, marker: Path, task: str
+    ) -> tuple[subprocess.Popen[bytes], Claim]:
+        # A multiprocessing spawn context leaves a process-wide resource tracker
+        # alive. Exclusive subreaper controls must also work after these cases.
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-B",
+                str(Path(__file__).resolve()),
+                str(worker.root),
+                str(worker.budget.max_jobs),
+            ],
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+        )
 
         def stop() -> None:
-            if process.is_alive():
-                process.kill()
-                process.join(10)
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(10)
 
         self.addCleanup(stop)
-        self.addCleanup(results.close)
-        return process, results
+        self.wait(marker / "ready")
+        claim = worker.held_claim(task)
+        assert claim is not None
+        self.assertEqual(claim.pid, proc.pid)
+        return proc, claim
 
     def test_processes_share_priority_fit_and_exclusive_resources(self) -> None:
         root = self.root / "concurrent"
@@ -109,29 +102,17 @@ class WorkerTests(unittest.TestCase):
             priority=80,
             resources=Resources(exclusive=("other",)),
         )
-        context = multiprocessing.get_context("spawn")
-        output = context.Queue()
-        first_process = context.Process(
-            target=concurrent_child, args=(str(root), output)
-        )
-        second_process = context.Process(
-            target=concurrent_child, args=(str(root), output)
-        )
         try:
-            first_process.start()
-            self.assertEqual(output.get(timeout=10).task, "first")
-            self.wait(first / "ready")
-            second_process.start()
-            self.assertEqual(output.get(timeout=10).task, "third")
-            self.wait(third / "ready")
+            first_process, _ = self.process(worker, first, "first")
+            second_process, _ = self.process(worker, third, "third")
             self.assertIsNone(worker.start_once())
             (third / "release").touch()
-            second_process.join(10)
-            self.assertEqual(second_process.exitcode, 0)
+            second_process.wait(10)
+            self.assertEqual(second_process.returncode, 0)
             self.assertIsNone(worker.start_once())  # exclusive conflict persists
             (first / "release").touch()
-            first_process.join(10)
-            self.assertEqual(first_process.exitcode, 0)
+            first_process.wait(10)
+            self.assertEqual(first_process.returncode, 0)
             started = worker.start_once()
             assert started is not None
             claim, thread = started
@@ -145,11 +126,6 @@ class WorkerTests(unittest.TestCase):
         finally:
             for path in (first, blocked, third):
                 (path / "release").touch()
-            for proc in (first_process, second_process):
-                if proc.is_alive():
-                    proc.kill()
-                    proc.join(10)
-            output.close()
 
     def test_priority_fifo_and_exact_resource_replay(self) -> None:
         worker = self.worker
@@ -265,14 +241,12 @@ class WorkerTests(unittest.TestCase):
         self.worker.enqueue("second", "quick", b"result")
         with self.assertRaises(ValueError):
             self.worker.enqueue("second", "quick", b"conflict")
-        proc, out = self.process()
-        claim = out.get(timeout=10)
-        self.wait(self.root / "ready")
+        proc, claim = self.process(self.worker, self.root, "first")
         self.assertEqual(claim.task, "first")
         self.assertIsNone(self.worker.start_once())
         (self.root / "release").touch()
-        proc.join(10)
-        self.assertEqual(proc.exitcode, 0)
+        proc.wait(10)
+        self.assertEqual(proc.returncode, 0)
         self.assertEqual(self.worker.result("first"), ("qualified", b"first"))
         started = self.worker.start_once()
         assert started is not None
@@ -285,15 +259,13 @@ class WorkerTests(unittest.TestCase):
 
     def test_crash_holds_until_verified_retirement_and_fences_stale(self) -> None:
         self.worker.enqueue("first", "gate", os.fsencode(self.root))
-        proc, out = self.process()
-        old = out.get(timeout=10)
-        self.wait(self.root / "ready")
+        proc, old = self.process(self.worker, self.root, "first")
         restarted = Worker(self.root, {"gate": gated, "quick": quick})
         self.assertIsNone(restarted.start_once())
         with self.assertRaises(ValueError):
             restarted.retry(old, verify_retired=lambda _: True)
         proc.kill()
-        proc.join(10)
+        proc.wait(10)
         self.assertIsNone(restarted.start_once())
         with self.assertRaises(ValueError):
             restarted.retry(old, verify_retired=lambda _: False)
@@ -323,3 +295,11 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(restarted.result("first"), ("qualified", b"first"))
         with self.assertRaises(ValueError):
             restarted.retry(old, verify_retired=lambda _: True)
+
+
+if __name__ == "__main__":
+    size = int(sys.argv[2])
+    budget = Budget() if size == 1 else Budget(2, 2, 2, 2)
+    owner = Worker(Path(sys.argv[1]), {"gate": gated, "quick": quick}, budget=budget)
+    if owner.run_once() is None:
+        raise SystemExit("expected one admitted task")
