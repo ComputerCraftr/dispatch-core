@@ -43,14 +43,14 @@ class PollerDrainTests(unittest.TestCase):
 
     def test_only_selected_lane_blocks_queued_and_running(self) -> None:
         self.worker.enqueue("other", self.other, b"x")
-        poller._drained_lane(self.config, "unit-v1")
+        poller.require_drained_lane(self.config, "unit-v1")
         self.worker.enqueue("selected", self.binding, b"x")
         with self.assertRaisesRegex(ValueError, "not drained"):
-            poller._drained_lane(self.config, "unit-v1")
+            poller.require_drained_lane(self.config, "unit-v1")
         with database.transaction(self.root / "dispatch.sqlite") as db:
             db.execute("UPDATE work SET phase='running' WHERE id='selected'")
         with self.assertRaisesRegex(ValueError, "not drained"):
-            poller._drained_lane(self.config, "unit-v1")
+            poller.require_drained_lane(self.config, "unit-v1")
 
     def test_unreleased_terminal_stays_blocked_and_released_passes(self) -> None:
         self.worker.enqueue("selected", self.binding, b"x", routed=True)
@@ -60,16 +60,16 @@ class PollerDrainTests(unittest.TestCase):
                 "UPDATE worker_jobs SET route_phase='reporting_terminal' WHERE id='selected'"
             )
         with self.assertRaisesRegex(ValueError, "not drained"):
-            poller._drained_lane(self.config, "unit-v1")
+            poller.require_drained_lane(self.config, "unit-v1")
         with database.transaction(self.root / "dispatch.sqlite") as db:
             db.execute(
                 "UPDATE worker_jobs SET route_phase='released' WHERE id='selected'"
             )
-        poller._drained_lane(self.config, "unit-v1")
+        poller.require_drained_lane(self.config, "unit-v1")
 
     def test_changed_authority_refused(self) -> None:
         setup.publish_file(
             self.contract, routing.encode({"lane": "unit-v1", "revision": 2}), 0o600
         )
         with self.assertRaisesRegex(ValueError, "authority changed"):
-            poller._drained_lane(self.config, "unit-v1")
+            poller.require_drained_lane(self.config, "unit-v1")

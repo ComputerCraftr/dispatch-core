@@ -10,7 +10,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from . import database, routing, sender, setup, transport, workloads
 from .fields import fields, pairs
@@ -158,7 +158,10 @@ def _exchange(config: Path, lane: str, report: dict[str, Any]) -> dict[str, Any]
             reply[:32], hmac.digest(key, packet + reply[32:], "sha256")
         ):
             raise ValueError("unverified enrollment response")
-        return json.loads(reply[32:], object_pairs_hook=pairs)
+        result: object = json.loads(reply[32:], object_pairs_hook=pairs)
+        if not isinstance(result, dict):
+            raise ValueError("invalid enrollment reply")
+        return cast(dict[str, Any], result)
 
     hello = send(HELLO, dict(lane=lane, nonce=os.urandom(32).hex()))
     return send(REGISTER, dict(lane=lane, nonce=hello["nonce"], report=report))

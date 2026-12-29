@@ -180,7 +180,7 @@ def exclusive(settings: Settings) -> Generator[None]:
         os.close(fd)
 
 
-def _drained_lane(config: Path, lane: str) -> None:
+def require_drained_lane(config: Path, lane: str) -> None:
     """Check the old binding while the operator keeps all worker admissions stopped.
 
     The poller lock excludes other pollers only. It does not fence standalone
@@ -188,12 +188,16 @@ def _drained_lane(config: Path, lane: str) -> None:
     """
     from . import workloads
 
-    settings = cli._read_config(config)
-    local = settings["targets"].get(lane)
+    settings = setup.private_json(config)
+    targets = settings["targets"]
+    if not isinstance(targets, dict):
+        raise ValueError("invalid renewal targets")
+    local = cast(dict[str, object], targets).get(lane)
     if not isinstance(local, dict):
         raise ValueError("missing renewal lane")
-    binding = local.get("contract_sha256")
-    contract_path = local.get("contract")
+    target = cast(dict[str, object], local)
+    binding = target.get("contract_sha256")
+    contract_path = target.get("contract")
     if (
         not isinstance(binding, str)
         or not re.fullmatch("[0-9a-f]{64}", binding)
@@ -203,7 +207,9 @@ def _drained_lane(config: Path, lane: str) -> None:
     contract = setup.private_json(Path(contract_path))
     if contract.get("lane") != lane or workloads.fingerprint(contract) != binding:
         raise ValueError("lane authority changed")
-    root = cli._path(settings["root"])
+    if not isinstance(settings["root"], str):
+        raise ValueError("invalid worker path")
+    root = Path(settings["root"])
     info = root.lstat()
     if (
         root.resolve(strict=True) != root
@@ -243,7 +249,7 @@ def serve(config: Path) -> None:
             for lane in routing.lanes(enabled):
                 if any(item.lane == lane for item in pending(journal)):
                     raise ValueError("pending offers block capability switch")
-                _drained_lane(settings.worker_config, lane)
+                require_drained_lane(settings.worker_config, lane)
                 renewal.renew(config, lane)
         _loop(config, settings)
 
