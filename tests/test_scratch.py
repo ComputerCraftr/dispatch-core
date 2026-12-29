@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -173,30 +172,32 @@ from dispatch_core.worker import Worker\nfrom dispatch_core import cli, scratch\
     def test_interrupted_removal_resumes_from_intent(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
-            worker = Worker(root, {"fixture": lambda _p, _c: b"ok"})
-            worker.enqueue("one", "fixture", b"x")
-            get_claim = cast(
-                Callable[[Worker], tuple[Claim, str, bytes] | None],
-                vars(Worker)["_claim"],
-            )
-            claimed = get_claim(worker)
-            assert claimed is not None
-            claim = claimed[0]
-            directory, record = scratch.create(root, claim, Path(os.getcwd()))
-            original_remove = shutil.rmtree
-
-            def interrupted(path: Path) -> None:
-                original_remove(path)
-                raise OSError("simulated crash after removal")
-
-            with patch("dispatch_core.scratch.shutil.rmtree", side_effect=interrupted):
-                with self.assertRaises(OSError):
-                    scratch.retire(root, claim, directory, record)
-            self.assertEqual(scratch.sweep_verified(worker), (0, 1))
-            self.assertTrue(record.with_suffix(".intent").exists())
-            self.assertFalse(record.with_suffix(".retired").exists())
-            with patch("dispatch_core.worker.os.kill", side_effect=ProcessLookupError):
-                self.assertEqual(scratch.sweep_verified(worker), (1, 0))
+            worker = Worker(root, {"hold": lambda _p, _c: b"ok"})
+            worker.enqueue("one", "hold", b"interrupt-retirement")
+            with subprocess.Popen(
+                [
+                    sys.executable,
+                    "-B",
+                    str(Path(__file__).with_name("scratch_owner.py")),
+                    str(root),
+                ],
+                env={
+                    **os.environ,
+                    "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+                },
+                stdout=subprocess.PIPE,
+                text=True,
+            ) as owner:
+                try:
+                    assert owner.stdout is not None
+                    record = Path(owner.stdout.readline().strip())
+                    self.assertEqual(scratch.sweep_verified(worker), (0, 1))
+                    self.assertTrue(record.with_suffix(".intent").exists())
+                    self.assertFalse(record.with_suffix(".retired").exists())
+                finally:
+                    owner.kill()
+                    owner.wait(timeout=10)
+            self.assertEqual(scratch.sweep_verified(worker), (1, 0))
             self.assertEqual(worker.result("one"), ("running", None))
             self.assertTrue(record.with_suffix(".retired").exists())
             self.assertFalse(record.exists())
