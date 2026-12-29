@@ -122,9 +122,14 @@ def verify_wheel(path: Path, expected_sha256: str) -> str:
     import io
 
     with zipfile.ZipFile(io.BytesIO(data)) as wheel:
-        names = wheel.namelist()
+        members = wheel.infolist()
+        names = [member.filename for member in members]
         if (
-            len(names) != len(set(names))
+            len(names) > 10000
+            or sum(member.file_size for member in members) > 64 * 1024 * 1024
+            or any(member.file_size > 16 * 1024 * 1024 for member in members)
+            or any(stat.S_ISLNK(member.external_attr >> 16) for member in members)
+            or len(names) != len(set(names))
             or "dispatch_core/cli.py" not in names
             or "dispatch_core/host_lease/process_group.py" not in names
             or any(
@@ -371,6 +376,14 @@ def stage_environment(
         raise ValueError("full source revision required")
     if not bootstrap.is_absolute() or not bootstrap.is_file():
         raise ValueError("absolute bootstrap interpreter required")
+    executable = bootstrap.resolve(strict=True).stat()
+    if (
+        not stat.S_ISREG(executable.st_mode)
+        or executable.st_uid not in (0, os.getuid())
+        or executable.st_mode & 0o022
+        or not executable.st_mode & 0o111
+    ):
+        raise ValueError("untrusted bootstrap interpreter")
     versions = layout_value.data / "versions"
     versions.mkdir(mode=0o700, exist_ok=True)
     info = versions.lstat()
@@ -624,6 +637,10 @@ def _install(
     paths = layout(home, platform, xdg=overrides)
     for directory in (paths.data, paths.config, paths.state, paths.service):
         _ensure(directory, home, overrides)
+        if (directory != paths.service or platform == "linux") and (
+            directory.lstat().st_mode & 0o077
+        ):
+            raise ValueError("application directories must be private")
     if platform == "linux":
         _ensure(paths.config.parent / "autostart", home, overrides)
     previous = _existing_manifest(paths)

@@ -319,6 +319,22 @@ class SetupTests(unittest.TestCase):
         with _installation_lock(paths.state):
             pass
 
+    def test_wheel_rejects_link_and_traversal(self) -> None:
+        for name in ("dispatch_core/../escape", "dispatch_core/link"):
+            path = self.home / "malformed.whl"
+            with zipfile.ZipFile(path, "w") as wheel:
+                wheel.writestr("dispatch_core/cli.py", "")
+                wheel.writestr("dispatch_core/host_lease/process_group.py", "")
+                wheel.writestr(
+                    "dispatch_core-0.1.dist-info/METADATA", "Name: dispatch-core\n"
+                )
+                info = zipfile.ZipInfo(name)
+                if name.endswith("link"):
+                    info.external_attr = 0o120777 << 16
+                wheel.writestr(info, "payload")
+            with self.assertRaises(ValueError):
+                verify_wheel(path, hashlib.sha256(path.read_bytes()).hexdigest())
+
     def test_exact_wheel_pin_and_runtime_dependency_guard(self) -> None:
         path = self.home / "sample.whl"
         with zipfile.ZipFile(path, "w") as wheel:
