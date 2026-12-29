@@ -177,7 +177,8 @@ def _check_optional_parameters(
 
 
 class _RoutedFailure(Exception):
-    def __init__(self, output: bytes) -> None:
+    def __init__(self, category: str, output: bytes) -> None:
+        self.category = category
         self.output = output
         super().__init__("supervised routed command failed")
 
@@ -202,6 +203,13 @@ def _capture(
         environment.pop("DISPATCH_PARAMETERS_FILE", None)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
+        if (
+            parameter_file is not None
+            and directory is not None
+            and started
+            and len(retired) == len(started)
+        ):
+            raise _RoutedFailure("execution_timeout", b"")
         raise TimeoutError("target timeout")
     with (
         tempfile.TemporaryFile(dir=directory) as output,
@@ -218,18 +226,27 @@ def _capture(
                 raise ValueError("output exceeds limit")
 
         started.append(True)
-        code = run_group(
-            argv,
-            cwd=cwd,
-            env=environment,
-            on_tree_retired=(lambda: retired.append(True))
-            if directory is not None
-            else None,
-            timeout=remaining,
-            check=check,
-            stdout=output.fileno(),
-            stderr=errors.fileno(),
-        )
+        try:
+            code = run_group(
+                argv,
+                cwd=cwd,
+                env=environment,
+                on_tree_retired=(lambda: retired.append(True))
+                if directory is not None
+                else None,
+                timeout=remaining,
+                check=check,
+                stdout=output.fileno(),
+                stderr=errors.fileno(),
+            )
+        except TimeoutError as error:
+            if parameter_file is None:
+                raise
+            output.seek(0)
+            errors.seek(0)
+            raise _RoutedFailure(
+                "execution_timeout", (output.read(32768) + errors.read(32768))[:65536]
+            ) from error
         check()
         if directory is not None and len(retired) != len(started):
             raise RuntimeError("whole-tree retirement was not established")
@@ -237,7 +254,10 @@ def _capture(
             if parameter_file is not None:
                 output.seek(0)
                 errors.seek(0)
-                raise _RoutedFailure((output.read(32768) + errors.read(32768))[:65536])
+                raise _RoutedFailure(
+                    "execution_nonzero",
+                    (output.read(32768) + errors.read(32768))[:65536],
+                )
             raise ValueError(f"supervised command failed: {code}")
         output.seek(0)
         return output.read(MAX_OUTPUT + 1)
@@ -272,9 +292,9 @@ def _callback(
         started: list[bool] = []
         capture_dir = directory if own else None
         failure: _RoutedFailure | None = None
+        parameter_file: Path | None = None
+        parameter_identity: tuple[int, int] | None = None
         try:
-            parameter_file = None
-            parameter_identity: tuple[int, int] | None = None
             if parameters is not None:
                 parameter_fd, parameter_name = tempfile.mkstemp(
                     prefix="parameters-", dir=directory
@@ -317,6 +337,7 @@ def _callback(
                 raise ValueError("validator produced no bounded receipt")
             return receipt
         except _RoutedFailure as error:
+            _check_optional_parameters(parameter_file, parameters, parameter_identity)
             failure = error
             raise
         finally:
@@ -325,9 +346,7 @@ def _callback(
             elif record is not None and started and len(retired) == len(started):
                 scratch.retire(root, claim, directory, record)
                 if failure is not None:
-                    raise RetiredFailure(
-                        "execution_nonzero", failure.output
-                    ) from failure
+                    raise RetiredFailure(failure.category, failure.output) from failure
 
     return execute
 

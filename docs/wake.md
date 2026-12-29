@@ -47,3 +47,23 @@ a hard transient disk cap.
 
 `python3 -B -m unittest tests.test_wake` exercises only fake consumers and
 real local child processes. It does not invoke a model or agent.
+
+## Routed timeouts and continuation
+
+A routed command that exhausts its deadline produces a failed result only
+after the worker verifies process-tree and scratch retirement. The poller
+delivers that result through the same authenticated path as a success and
+can claim the next eligible job. An uncertain retirement holds the claim.
+
+For a worker that died after cleanup but before publishing its timeout, the
+trusted operator can use `Worker.reconcile_timeout` on the worker host.
+Supply the original claim, the digest in its private `.retired` marker and
+an independent verifier of that exact timeout and retirement. The verifier
+runs under the dead-owner generation fence and must not reenter the journal.
+A marker by itself establishes neither timeout nor process retirement.
+A stale or repeated reconciliation is refused. Leave the pending offer
+intact so the poller can deliver the failed result without re-executing it.
+
+A headless acknowledgement records a receipt in the owner ledger. It does
+not resume a Desktop conversation. The poller continues taking approved
+work independently. Retrying a failed proof requires a fresh authorization.

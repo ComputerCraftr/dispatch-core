@@ -3,13 +3,28 @@
 
 import base64
 import json
+import multiprocessing
 import tempfile
 import unittest
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
-from dispatch_core import database
+from dispatch_core import database, scratch
 from dispatch_core.worker import MAX_INPUT, Claim, RetiredFailure, Worker
+
+
+def retired_owner(root: Path) -> None:
+    def interrupted(_payload: bytes, claim: Claim) -> bytes:
+        directory, record = scratch.create(root, claim, Path.cwd())
+        scratch.retire(root, claim, directory, record)
+        (root / "claim").write_text(json.dumps(asdict(claim)))
+        raise TimeoutError
+
+    try:
+        Worker(root, {"old": interrupted}).run_once()
+    except TimeoutError:
+        return
+    raise AssertionError("expected interrupted callback")
 
 
 class FailedWorkerTests(unittest.TestCase):
@@ -69,3 +84,45 @@ class FailedWorkerTests(unittest.TestCase):
         for category, output in (("Invalid", b""), ("x", b"x" * (MAX_INPUT + 1))):
             with self.assertRaises(ValueError):
                 RetiredFailure(category, output)
+
+    def test_dead_timeout_requires_generation_retirement_and_external_proof(
+        self,
+    ) -> None:
+        worker = Worker(self.root, {"old": lambda p, _c: p})
+        worker.enqueue("first", "old", b"first")
+        worker.enqueue("second", "old", b"second")
+        owner = multiprocessing.get_context("spawn").Process(
+            target=retired_owner, args=(self.root,)
+        )
+        owner.start()
+        owner.join(15)
+        self.assertEqual(owner.exitcode, 0)
+        claim = Claim(**json.loads((self.root / "claim").read_bytes()))
+        receipt = self.root / "scratch-records" / (claim.nonce + ".retired")
+        digest = receipt.read_text().strip()
+        for candidate, proof, verified in (
+            (replace(claim, epoch=claim.epoch + 1), digest, True),
+            (claim, "0" * 64, True),
+            (claim, digest, False),
+        ):
+            with self.assertRaises(ValueError):
+                worker.reconcile_timeout(
+                    candidate,
+                    retirement_digest=proof,
+                    verify_timeout=lambda _, value=verified: value,
+                )
+            self.assertIsNone(worker.run_once())
+        worker.reconcile_timeout(
+            claim,
+            retirement_digest=digest,
+            verify_timeout=lambda actual: actual == claim,
+        )
+        phase, payload = worker.result("first")
+        self.assertEqual(phase, "failed")
+        self.assertEqual(json.loads(payload or b"")["category"], "execution_timeout")
+        with self.assertRaisesRegex(ValueError, "stale"):
+            worker.reconcile_timeout(
+                claim, retirement_digest=digest, verify_timeout=lambda _: True
+            )
+        worker.run_once()
+        self.assertEqual(worker.result("second"), ("qualified", b"second"))

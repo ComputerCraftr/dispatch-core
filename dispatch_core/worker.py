@@ -336,17 +336,56 @@ class Worker:
         """Commit only an exact live claim after trusted verified-retirement signal."""
         if _identity() != (claim.pid, claim.start, claim.boot):
             raise ValueError("claim belongs to another process")
+        with self._db() as db:
+            self._fenced(db, claim)
+            self._store_failure(db, claim, failure)
+
+    @staticmethod
+    def _store_failure(
+        db: sqlite3.Connection, claim: Claim, failure: RetiredFailure
+    ) -> None:
         evidence = failure.receipt()
         if not 0 < len(evidence) <= MAX_OUTPUT:
             raise ValueError("invalid failure receipt")
-        with self._db() as db:
-            self._fenced(db, claim)
-            db.execute(
-                "UPDATE worker_jobs SET output=? WHERE id=?", (evidence, claim.task)
-            )
-            db.execute(
-                "UPDATE work SET phase='failed',evidence=? WHERE id=?",
-                ("verified-retired-failure-v1", claim.task),
+        db.execute("UPDATE worker_jobs SET output=? WHERE id=?", (evidence, claim.task))
+        db.execute(
+            "UPDATE work SET phase='failed',evidence=? WHERE id=?",
+            ("verified-retired-failure-v1", claim.task),
+        )
+
+    def reconcile_timeout(
+        self,
+        claim: Claim,
+        *,
+        retirement_digest: str,
+        verify_timeout: Callable[[Claim], bool],
+    ) -> None:
+        """Fence an independently attested dead-owner timeout without re-execution."""
+        if not re.fullmatch(r"[a-f0-9]{48}", claim.nonce) or not re.fullmatch(
+            r"[a-f0-9]{64}", retirement_digest
+        ):
+            raise ValueError("invalid retirement identity")
+        with self.retirement_fence(claim) as db:
+            records = self.root / "scratch-records"
+            receipt = records / (claim.nonce + ".retired")
+            info = receipt.lstat()
+            if (
+                records.resolve(strict=True) != records
+                or not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_mode & 0o077
+                or info.st_nlink != 1
+                or info.st_size != 65
+                or receipt.read_bytes() != (retirement_digest + "\n").encode()
+                or os.path.lexists(receipt.with_suffix(".json"))
+                or os.path.lexists(receipt.with_suffix(".intent"))
+                or verify_timeout(claim) is not True
+            ):
+                raise ValueError("timeout retirement not verified")
+            self._store_failure(
+                db,
+                claim,
+                RetiredFailure("execution_timeout", retirement_digest.encode()),
             )
 
     def _execute(self, claim: Claim, name: str, payload: bytes) -> None:

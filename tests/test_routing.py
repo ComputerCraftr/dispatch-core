@@ -4,12 +4,13 @@
 import hmac
 import json
 import os
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
-from dispatch_core import approval, database, notifications, routing, setup
+from dispatch_core import approval, cli, database, notifications, routing, setup
 
 
 class Routes(unittest.TestCase):
@@ -22,6 +23,8 @@ class Routes(unittest.TestCase):
         self.lanes = ["docs-v1", "unit-v1"]
         self.key = os.urandom(32)
         self.peer = "f" * 64
+        self.bindings: dict[str, str] = {}
+        self.timeout = 30
         self.claims: dict[str, bytes] = {}
         self.handler = routing.handler(self.journal, self.lanes, self.key, self.peer)
         (self.root / "approved").mkdir()
@@ -49,9 +52,9 @@ class Routes(unittest.TestCase):
             cpu=1,
             memory=1024,
             disk=4096,
-            timeout=30,
+            timeout=self.timeout,
         )
-        binding, ticket = "e" * 64, os.urandom(32).hex()
+        binding, ticket = self.bindings.get(lane, "e" * 64), os.urandom(32).hex()
         task = routing.identity(lane, ticket, binding, routing.encode(params))
         exe = Path("/usr/bin/true").resolve()
         if not exe.exists():
@@ -82,8 +85,8 @@ class Routes(unittest.TestCase):
             dict(
                 nonce=os.urandom(32).hex(),
                 lanes=[lane],
-                bindings=["e" * 64],
-                limits=[routing.digest(routing.encode([1, 1024, 4096, 30]))],
+                bindings=[self.bindings.get(lane, "e" * 64)],
+                limits=[routing.digest(routing.encode([1, 1024, 4096, self.timeout]))],
                 capacity=[1, 1024, 4096],
                 worker=self.peer,
                 slots=1,
@@ -142,6 +145,70 @@ class Routes(unittest.TestCase):
                 dict(db.execute("SELECT task,outcome FROM routes")),
                 {first.task: "qualified", second.task: "failed"},
             )
+
+    @unittest.skipUnless(sys.platform == "linux", "requires verified adoption")
+    def test_blind_timeout_then_next_job(self) -> None:
+        self.timeout = 1
+        exe = str(Path(sys.executable).resolve())
+        config = self.root / "worker.json"
+        worker_root = self.root / "worker"
+        worker_root.mkdir(mode=0o700)
+        targets = {
+            lane: dict(
+                argv=[exe, "-B", "-c", program],
+                validator=[
+                    exe,
+                    "-B",
+                    "-c",
+                    "import sys; print(open(sys.argv[1]).read().strip())",
+                    "{output}",
+                ],
+                cwd=str(self.root),
+                timeout=self.timeout,
+                priority=0,
+                resources=dict(cpu=1, memory=1024, disk=4096, exclusive=[]),
+            )
+            for lane, program in zip(
+                self.lanes,
+                ("import time; time.sleep(60)", "print('passed')"),
+                strict=True,
+            )
+        }
+        setup.publish_file(
+            config,
+            routing.encode(
+                dict(
+                    schema="dispatch-config-v1",
+                    root=str(worker_root),
+                    budget=dict(max_jobs=1, cpu=1, memory=1024, disk=4096),
+                    targets=targets,
+                )
+            ),
+            0o600,
+        )
+        self.bindings = {lane: cli.target_binding(config, lane) for lane in self.lanes}
+        items = [self.submit(lane) for lane in self.lanes]
+        worker = cli.start_worker(config)
+        for lane, item, phase in zip(
+            self.lanes, items, ("failed", "qualified"), strict=True
+        ):
+            offer = routing.parse_offer(self.request(lane))
+            cli.enqueue_routed(
+                config, lane, offer.binding, offer.task, offer.parameters
+            )
+            worker.run_once(expected_task=offer.task)
+            actual, payload = worker.result(offer.task)
+            self.assertEqual(actual, phase)
+            assert payload is not None
+            if phase == "failed":
+                self.assertEqual(json.loads(payload)["category"], "execution_timeout")
+            else:
+                self.assertEqual(payload, b"passed\n")
+            self.end(item, phase == "qualified", payload)
+            self.end(item, phase == "qualified", payload)
+            self.assertFalse(self.request(lane))
+        with database.transaction(self.journal) as db:
+            self.assertEqual(len(notifications.all_items(db)), 2)
 
     def test_closed_parameter_schema_and_policy(self) -> None:
         with self.assertRaises(ValueError):
