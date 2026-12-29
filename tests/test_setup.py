@@ -155,6 +155,17 @@ class SetupTests(unittest.TestCase):
         import sys
         from unittest.mock import patch
 
+        interpreter = Path(sys.executable)
+        if interpreter.stat().st_mode & 0o022:
+            import venv
+
+            local = self.home / "bootstrap"
+            venv.EnvBuilder(
+                with_pip=False, symlinks=False, system_site_packages=True
+            ).create(local)
+            interpreter = local / "bin/python"
+            self.assertFalse(interpreter.is_symlink())
+            interpreter.chmod(0o700)
         source = Path(__file__).resolve().parents[1]
         wheel = self.home / "dispatch_core-0.1-py3-none-any.whl"
         records: list[tuple[str, str, str]] = []
@@ -228,7 +239,7 @@ class SetupTests(unittest.TestCase):
                     wheel,
                     digest,
                     "a" * 40,
-                    bootstrap=Path(sys.executable),
+                    bootstrap=interpreter,
                 ),
                 "installed",
             )
@@ -240,7 +251,7 @@ class SetupTests(unittest.TestCase):
                     wheel,
                     digest,
                     "a" * 40,
-                    bootstrap=Path(sys.executable),
+                    bootstrap=interpreter,
                 ),
                 "unchanged",
             )
@@ -262,7 +273,7 @@ class SetupTests(unittest.TestCase):
                     second_wheel,
                     second_digest,
                     "b" * 40,
-                    bootstrap=Path(sys.executable),
+                    bootstrap=interpreter,
                 )
             self.assertEqual(os.readlink(paths.data / "venv"), old_link)
             self.assertEqual(
@@ -292,7 +303,7 @@ class SetupTests(unittest.TestCase):
                     second_wheel,
                     second_digest,
                     "b" * 40,
-                    bootstrap=Path(sys.executable),
+                    bootstrap=interpreter,
                 )
             self.assertEqual(os.readlink(paths.data / "venv"), old_link)
             self.assertEqual(

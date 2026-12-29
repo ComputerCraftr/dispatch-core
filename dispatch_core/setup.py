@@ -377,7 +377,6 @@ def stage_environment(
     layout_value: Layout, wheel: Path, digest: str, revision: str, bootstrap: Path
 ) -> Path:
     """Stage a pinned, offline environment; never switch a live service."""
-    import json
     import tempfile
 
     verify_wheel(wheel, digest)
@@ -413,11 +412,34 @@ def stage_environment(
             raise ValueError("existing environment identity mismatch")
         _verify_installed(final / "bin/python", wheel, home=layout_value.data)
         return final
-    temp = tempfile.mkdtemp(prefix=".stage-", dir=versions)
-    stage = Path(temp) / "venv"
+    with tempfile.TemporaryDirectory(prefix=".stage-", dir=versions) as temp:
+        pinned = Path(temp) / wheel.name
+        pinned.write_bytes(wheel.read_bytes())
+        pinned.chmod(0o600)
+        verify_wheel(pinned, digest)
+        _stage_version(
+            Path(temp), pinned, digest, revision, bootstrap, layout_value.data, final
+        )
+    _verify_installed(final / "bin/python", wheel, home=layout_value.data)
+    verify_wheel(wheel, digest)
+    return final
+
+
+def _stage_version(
+    temp: Path,
+    wheel: Path,
+    digest: str,
+    revision: str,
+    bootstrap: Path,
+    home: Path,
+    final: Path,
+) -> None:
+    import json
+
+    stage = temp / "venv"
     _run(
         [str(bootstrap), "-I", "-B", "-m", "venv", "--without-pip", str(stage)],
-        home=layout_value.data,
+        home=home,
     )
     python = stage / "bin/python"
     _run(
@@ -435,9 +457,9 @@ def stage_environment(
             "--no-compile",
             str(wheel),
         ],
-        home=layout_value.data,
+        home=home,
     )
-    _verify_installed(python, wheel, home=layout_value.data)
+    _verify_installed(python, wheel, home=home)
     marker_path = stage / "install.json"
     marker_path.write_text(
         json.dumps(
@@ -454,10 +476,6 @@ def stage_environment(
     if final.exists() or final.is_symlink():
         raise ValueError("environment destination appeared")
     stage.rename(final)
-    Path(temp).rmdir()
-    _verify_installed(final / "bin/python", wheel, home=layout_value.data)
-    verify_wheel(wheel, digest)
-    return final
 
 
 LABEL = "org.dispatch-core.service"
