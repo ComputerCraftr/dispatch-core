@@ -18,16 +18,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          submodules: true
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: ${{ matrix.python }}
       - if: runner.os == 'Linux'
-        run: python -B -m pip install --no-compile -r requirements-dev.txt
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "26.15.1"
+          package-manager-cache: false
       - if: runner.os == 'Linux'
-        run: |
-          python -B -m ruff format --check .
-          python -B -m ruff check .
-          python -B -m mypy --strict dispatch_core tests
+        run: python -B -m verified_tooling.process.quality_bootstrap
+      - if: runner.os == 'Linux'
+        run: python -B -m verified_tooling.quality --gitlink verified_tooling
       - run: python -B tests/run.py
   verdict:
     name: Required CI verdict
@@ -35,6 +38,10 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          submodules: true
       - env:
-          CHECK_RESULT: ${{ needs.check.result }}
-        run: test "$CHECK_RESULT" = success
+          CI_NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python3 -B -m verified_tooling.ci_plan.verdict --require check

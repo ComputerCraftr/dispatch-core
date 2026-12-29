@@ -6,8 +6,13 @@ and a recoverable notification journal. See the [CLI guide](docs/cli.md).
 
 ## Run the controls
 
-Use Python 3.12 or newer on POSIX with OpenSSL on PATH. From this directory,
-run `python3 -B -m unittest discover -s tests`. The round-trip test creates
+Use Python 3.12 or newer on POSIX with OpenSSL on PATH. The installed service uses only
+the Python standard library. For development run `git submodule update --init`,
+then `python3 -B tests/run.py`. The pinned development submodule provides
+test inventory, diagnostics and strict quality checks. From an isolated
+environment with the pinned dependencies in `verified_tooling/requirements-quality.txt`
+and Node 26.15.1 run `python3 -B -m verified_tooling.quality --gitlink verified_tooling`.
+The round-trip test creates
 temporary certificates and a loopback listener. It needs no external service.
 
 ## Worker and sender
