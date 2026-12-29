@@ -153,6 +153,11 @@ def service_files(
     import plistlib
     import shlex
 
+    # Pin the environment directory. Resolving bin/python itself would
+    # escape the venv and lose its installed capability modules.
+    if python not in (data / "venv/bin/python", final / "bin/python"):
+        raise ValueError("service interpreter is outside the selected environment")
+    python = final / "bin/python"
     cfg = config / ("receive.json" if platform == "darwin" else "worker.json")
     reader(cfg)
     command = [str(python), "-IBu", "-m", "dispatch_core.cli", "--config", str(cfg)]

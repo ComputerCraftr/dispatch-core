@@ -463,6 +463,11 @@ class SetupTests(unittest.TestCase):
         headless.chmod(0o600)
         files = managed_files(self.home, "darwin", paths, python, final)
         self.assertEqual(len(files), 4)
+        receiver = plistlib.loads(
+            files[paths.service / "org.dispatch-core.service.plist"]
+        )
+        self.assertIn(str(final / "bin/python"), receiver["ProgramArguments"])
+        self.assertNotIn(str(python), receiver["ProgramArguments"])
         check_managed(files, previous, allow_additions=True)
         with self.assertRaises(ValueError):
             check_managed(files, previous)
@@ -525,12 +530,18 @@ class SetupTests(unittest.TestCase):
         python = paths.data / "venv/bin/python"
         baseline = managed_files(self.home, "linux", paths, python, final)[run]
         self.assertIn(b"worker --serve", baseline)
+        self.assertIn(bytes(final / "bin/python"), baseline)
+        self.assertNotIn(bytes(python), baseline)
         poller = paths.config / "poller.json"
         poller.write_text("{}")
         poller.chmod(0o600)
         selected = managed_files(self.home, "linux", paths, python, final)[run]
         self.assertIn(b"-m dispatch_core.poller --config", selected)
         self.assertNotIn(b"worker --serve", selected)
+        self.assertIn(bytes(final / "bin/python"), selected)
+        self.assertNotIn(bytes(python), selected)
+        with self.assertRaisesRegex(ValueError, "outside the selected environment"):
+            managed_files(self.home, "linux", paths, Path("/other/bin/python"), final)
         poller.chmod(0o644)
         with self.assertRaises(ValueError):
             managed_files(self.home, "linux", paths, python, final)
