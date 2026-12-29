@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from dispatch_core.host_lease import LeaseChanged, acquire, create_run_scratch
 from dispatch_core.host_lease.platforms import supported
+from dispatch_core.host_lease.process_group import wait_status
 
 
 def python_argv(mode: str, *args: str) -> list[str]:
@@ -401,7 +402,7 @@ class HostLeaseTests(unittest.TestCase):
         def guarded(group: int, signum: int) -> None:
             if signum:
                 # This raises ChildProcessError if the group leader was reaped.
-                os.waitid(os.P_PID, group, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                wait_status(group, os.WEXITED | os.WNOHANG | os.WNOWAIT)
                 sent.append(signum)
             real_killpg(group, signum)
 

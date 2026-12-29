@@ -16,12 +16,13 @@ import stat
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from . import database, receipts
+from .fields import fields, strings
 
 MAX_INPUT = 65_536
 MAX_OUTPUT = 1_048_576
@@ -61,7 +62,7 @@ class Resources:
             or len(self.exclusive) > 128
             or tuple(sorted(set(self.exclusive))) != self.exclusive
             or any(
-                not isinstance(x, str) or not x or len(x) > 256 or "\0" in x
+                type(x) is not str or not x or len(x) > 256 or "\0" in x
                 for x in self.exclusive
             )
         ):
@@ -158,7 +159,7 @@ class Worker:
         self._ready = True
 
     @contextmanager
-    def _db(self) -> Iterator[sqlite3.Connection]:
+    def _db(self) -> Generator[sqlite3.Connection]:
         info = self.root.lstat()
         if (
             (info.st_dev, info.st_ino) != self.identity
@@ -195,7 +196,7 @@ class Worker:
         resources: Resources = Resources(),
     ) -> None:
         if (
-            not isinstance(task, str)
+            type(task) is not str
             or not task
             or len(task) > 128
             or "\0" in task
@@ -204,7 +205,7 @@ class Worker:
             or len(payload) > MAX_INPUT
             or type(priority) is not int
             or not 0 <= priority <= 1000
-            or not isinstance(resources, Resources)
+            or not _valid_resources(resources)
             or resources.cpu > self.budget.cpu
             or resources.memory > self.budget.memory
             or resources.disk > self.budget.disk
@@ -383,16 +384,14 @@ def _decode_resources(data: str) -> Resources:
     if not data:
         # Pre-upgrade jobs have unknown resource claims and must hold the budget.
         raise ValueError("legacy resource accounting is unknown")
-    item = json.loads(data)
-    if (
-        not isinstance(item, dict)
-        or set(item) != {"cpu", "memory", "disk", "exclusive"}
-        or not isinstance(item["exclusive"], list)
-    ):
-        raise ValueError("invalid persisted resources")
+    item = fields(json.loads(data), {"cpu", "memory", "disk", "exclusive"})
     return Resources(
-        item["cpu"], item["memory"], item["disk"], tuple(item["exclusive"])
+        item["cpu"], item["memory"], item["disk"], strings(item["exclusive"])
     )
+
+
+def _valid_resources(value: object) -> bool:
+    return isinstance(value, Resources)
 
 
 def _fits(budget: Budget, active: list[Resources], wanted: Resources) -> bool:

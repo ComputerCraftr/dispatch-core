@@ -7,13 +7,13 @@ import fcntl
 import os
 import sqlite3
 import stat
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
 
 @contextmanager
-def transaction(path: Path) -> Iterator[sqlite3.Connection]:
+def transaction(path: Path) -> Generator[sqlite3.Connection]:
     parent = path.parent
     meta = parent.lstat()
     if (

@@ -15,7 +15,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 from . import linux_reaper
 
@@ -66,6 +66,19 @@ def _only_pinned_zombie(leader: int) -> bool:
     return pinned
 
 
+class WaitStatus(Protocol):
+    si_pid: int
+    si_status: int
+
+
+def wait_status(pid: int, options: int) -> WaitStatus | None:
+    """Use native non-reaping wait on hosts that expose the POSIX facility."""
+    if not hasattr(os, "waitid") or not options & os.WNOWAIT:
+        raise GroupUnverified("non-reaping waitid is unavailable")
+    wait: Callable[[int, int, int], WaitStatus | None] = vars(os)["waitid"]
+    return wait(os.P_PID, pid, options)
+
+
 class _Group:
     def __init__(self, cleanup_seconds: float):
         self.cleanup_seconds = cleanup_seconds
@@ -76,9 +89,7 @@ class _Group:
         assert self.child is not None
         try:
             return (
-                os.waitid(
-                    os.P_PID, self.child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
-                )
+                wait_status(self.child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
                 is not None
             )
         except (ChildProcessError, OSError) as error:

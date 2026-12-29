@@ -18,8 +18,9 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from .cli import _pairs, enqueue_bound
+from .cli import enqueue_bound
 from .completion import assignment, completion
+from .fields import pairs
 from .receipt_keys import derive
 from .transport import Handler, Intake
 
@@ -83,7 +84,7 @@ def handler(rule: dict[str, Any], key: bytes) -> Handler:
     return accept
 
 
-def _private(value: str) -> str:
+def private_address(value: str) -> str:
     address = ipaddress.IPv4Address(value)
     if (
         not address.is_private
@@ -106,10 +107,10 @@ def serve(config_path: Path) -> None:
         or config_path.resolve() != config_path
     ):
         raise ValueError("unsafe intake configuration")
-    cfg = json.loads(config_path.read_bytes(), object_pairs_hook=_pairs)
+    cfg = json.loads(config_path.read_bytes(), object_pairs_hook=pairs)
     if cfg["schema"] != "dispatch-intake-v1" or not 1 <= len(cfg["rules"]) <= 128:
         raise ValueError("invalid intake configuration")
-    local, peer = _private(cfg["local"]), _private(cfg["peer"])
+    local, peer = private_address(cfg["local"]), private_address(cfg["peer"])
     cert, private, ca = map(
         Path, (cfg["certificate"], cfg["key"], cfg["peer_certificate"])
     )
@@ -154,8 +155,12 @@ def serve(config_path: Path) -> None:
             return client, remote
 
     stop = threading.Event()
+
+    def finish(_signum: int, _frame: object) -> None:
+        stop.set()
+
     for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_: stop.set())
+        signal.signal(sig, finish)
     with PeerOnly(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind((local, cfg["port"]))

@@ -18,24 +18,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .fields import arguments, fields, pairs, strings
 from .host_lease.process_group import GroupInterrupted, run_group
 from .worker import MAX_OUTPUT, Budget, Claim, Resources, Worker
 
 MAX_CONFIG = 1_048_576
 _service_stop = threading.Event()
-
-
-def _object(value: object, keys: set[str]) -> dict[str, Any]:
-    if not isinstance(value, dict) or set(value) != keys:
-        raise ValueError("unexpected configuration fields")
-    return value
-
-
-def _pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
-    result = dict(items)
-    if len(result) != len(items):
-        raise ValueError("duplicate configuration field")
-    return result
 
 
 def _path(value: object) -> Path:
@@ -45,20 +33,6 @@ def _path(value: object) -> Path:
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError("absolute normalized path required")
     return path
-
-
-def _argv(value: object) -> tuple[str, ...]:
-    if (
-        not isinstance(value, list)
-        or not value
-        or len(value) > 128
-        or any(
-            not isinstance(x, str) or not x or "\0" in x or len(x) > 8192 for x in value
-        )
-    ):
-        raise ValueError("invalid argv")
-    _path(value[0])
-    return tuple(value)
 
 
 def _read_config(path: Path) -> dict[str, Any]:
@@ -83,8 +57,8 @@ def _read_config(path: Path) -> dict[str, Any]:
         after.st_ctime_ns,
     ) or len(data) != info.st_size:
         raise ValueError("configuration changed while reading")
-    result = _object(
-        json.loads(data, object_pairs_hook=_pairs),
+    result = fields(
+        json.loads(data, object_pairs_hook=pairs),
         {"schema", "root", "budget", "targets"},
     )
     if (
@@ -97,15 +71,15 @@ def _read_config(path: Path) -> dict[str, Any]:
 
 
 def _budget(value: object) -> Budget:
-    data = _object(value, {"max_jobs", "cpu", "memory", "disk"})
+    data = fields(value, {"max_jobs", "cpu", "memory", "disk"})
     return Budget(**data)
 
 
 def _target(value: object) -> dict[str, Any]:
-    data = _object(
+    data = fields(
         value, {"argv", "validator", "cwd", "timeout", "priority", "resources"}
     )
-    argv, validator = _argv(data["argv"]), _argv(data["validator"])
+    argv, validator = arguments(data["argv"]), arguments(data["validator"])
     if sum(arg == "{output}" for arg in validator) != 1 or any(
         "{output}" in arg and arg != "{output}" for arg in validator
     ):
@@ -121,14 +95,14 @@ def _target(value: object) -> dict[str, Any]:
         or not 0 <= priority <= 1000
     ):
         raise ValueError("invalid timeout or priority")
-    resources = _object(data["resources"], {"cpu", "memory", "disk", "exclusive"})
+    resources = fields(data["resources"], {"cpu", "memory", "disk", "exclusive"})
     if not isinstance(resources["exclusive"], list):
         raise ValueError("invalid exclusive resources")
     charge = Resources(
         resources["cpu"],
         resources["memory"],
         resources["disk"],
-        tuple(resources["exclusive"]),
+        strings(resources["exclusive"]),
     )
     return {
         "argv": argv,
@@ -205,7 +179,7 @@ def _configured(
     config = _read_config(config_path)
     root = _path(config["root"])
     targets: dict[str, tuple[dict[str, Any], str]] = {}
-    callbacks = {}
+    callbacks: dict[str, Callable[[bytes, Claim], bytes]] = {}
     for name, raw in config["targets"].items():
         if not isinstance(name, str) or not name or len(name) > 128:
             raise ValueError("invalid target name")

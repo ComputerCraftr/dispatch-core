@@ -22,18 +22,12 @@ from pathlib import Path
 from typing import Any
 
 from . import database, notifications
+from .fields import arguments, fields, pairs
 from .host_lease.process_group import GroupInterrupted, GroupUnverified, run_group
 
 MAX_CONFIG = 65_536
 MAX_ACK = 256
 _stop = threading.Event()
-
-
-def _pairs(rows: list[tuple[str, Any]]) -> dict[str, Any]:
-    result = dict(rows)
-    if len(result) != len(rows):
-        raise ValueError("duplicate configuration field")
-    return result
 
 
 def _config(path: Path) -> dict[str, Any]:
@@ -65,30 +59,18 @@ def _config(path: Path) -> dict[str, Any]:
         after.st_ctime_ns,
     ) or len(raw) != before.st_size:
         raise ValueError("configuration changed")
-    item: Any = json.loads(raw, object_pairs_hook=_pairs)
-    if (
-        not isinstance(item, dict)
-        or set(item) != {"schema", "root", "argv", "timeout", "retry_seconds"}
-        or item["schema"] != "dispatch-wake-v1"
-    ):
-        raise ValueError("invalid wake config")
-    root, argv, timeout, retry = (
-        item["root"],
-        item["argv"],
-        item["timeout"],
-        item["retry_seconds"],
+    item = fields(
+        json.loads(raw, object_pairs_hook=pairs),
+        {"schema", "root", "argv", "timeout", "retry_seconds"},
     )
+    if item["schema"] != "dispatch-wake-v1":
+        raise ValueError("invalid wake config")
+    argv = arguments(item["argv"])
+    root, timeout, retry = item["root"], item["timeout"], item["retry_seconds"]
     if (
         not isinstance(root, str)
         or not Path(root).is_absolute()
         or Path(root).resolve(strict=True) != Path(root)
-        or not isinstance(argv, list)
-        or not argv
-        or len(argv) > 128
-        or any(
-            not isinstance(x, str) or not x or "\0" in x or len(x) > 8192 for x in argv
-        )
-        or not Path(argv[0]).is_absolute()
         or type(timeout) is not int
         or not 1 <= timeout <= 300
         or type(retry) is not int

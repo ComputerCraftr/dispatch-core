@@ -10,7 +10,7 @@ import os
 import re
 import stat
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -18,7 +18,7 @@ LIMIT = 1 << 20
 
 
 @contextmanager
-def _locked(root: Path) -> Iterator[int]:
+def _locked(root: Path) -> Generator[int]:
     if root.resolve(strict=True) != root.absolute():
         raise ValueError("linked sender root")
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)

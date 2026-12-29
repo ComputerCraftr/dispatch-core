@@ -12,6 +12,7 @@ from pathlib import Path
 
 from dispatch_core.host_lease import process_group
 from dispatch_core.host_lease.platforms import supported
+from dispatch_core.host_lease.process_group import wait_status
 
 
 def python_argv(_mode: str, *args: str) -> list[str]:
@@ -29,7 +30,7 @@ class ProcessGroupTests(unittest.TestCase):
             start_new_session=True,
         ) as child:
             for _ in range(2):
-                info = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+                info = wait_status(child.pid, os.WEXITED | os.WNOWAIT)
                 self.assertIsNotNone(info)
                 assert info is not None
                 self.assertEqual((info.si_pid, info.si_status), (child.pid, 7))

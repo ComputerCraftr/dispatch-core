@@ -113,4 +113,4 @@ class Listener(unittest.TestCase):
 
     def test_refuses_wildcard(self) -> None:
         with self.assertRaises(ValueError):
-            receiver._private("0.0.0.0")
+            receiver.private_address("0.0.0.0")

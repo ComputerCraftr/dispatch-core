@@ -1,3 +1,4 @@
 version = 1
 python_version = "3.12"
 extend_select = ["I", "B", "UP"]
+import_roots = ["tests"]

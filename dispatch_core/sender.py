@@ -13,9 +13,9 @@ import stat
 from pathlib import Path
 
 from . import database, outbox, transport
-from .cli import _pairs
+from .fields import pairs
 from .receipt_keys import derive
-from .receiver import _private
+from .receiver import private_address
 
 
 def qualified(root: Path, task: str) -> bytes:
@@ -52,7 +52,7 @@ def send_packet(
     config_path: Path, packet: bytes, ack_prefix: bytes, spool: Path, name: str
 ) -> bool:
     """Send one exact packet using owner-configured authenticated transport."""
-    if not isinstance(name, str) or not name or len(name) > 256 or "\0" in name:
+    if type(name) is not str or not name or len(name) > 256 or "\0" in name:
         raise ValueError("invalid server name")
     if type(ack_prefix) is not bytes or not ack_prefix or len(ack_prefix) > 256:
         raise ValueError("invalid acknowledgement domain")
@@ -66,10 +66,10 @@ def send_packet(
         or config_path.resolve() != config_path
     ):
         raise ValueError("unsafe intake configuration")
-    cfg = json.loads(config_path.read_bytes(), object_pairs_hook=_pairs)
+    cfg = json.loads(config_path.read_bytes(), object_pairs_hook=pairs)
     if cfg["schema"] != "dispatch-intake-v1":
         raise ValueError("invalid intake configuration")
-    peer = _private(cfg["peer"])
+    peer = private_address(cfg["peer"])
     port = cfg["port"]
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("invalid peer port")
@@ -117,7 +117,7 @@ def send(
     config_path: Path, task: str, generation: str, root: Path, spool: Path, name: str
 ) -> bool:
     if not all(
-        isinstance(item, str) and item and len(item) <= 256 and "\0" not in item
+        type(item) is str and item and len(item) <= 256 and "\0" not in item
         for item in (task, generation)
     ):
         raise ValueError("invalid task or generation")
