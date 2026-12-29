@@ -207,6 +207,34 @@ def _renew_contract(value: object, *, executor: bool) -> dict[str, Any]:
     return data
 
 
+def _check_templates(
+    templates: dict[str, Any], old_inputs: dict[str, str], new_inputs: dict[str, str]
+) -> None:
+    packages: set[str] = set()
+    for template in templates.values():
+        parts = strings(template)
+        if (
+            len(parts) < 4
+            or parts[:3] != ("{runtime}", "-IB", "-m")
+            or any(not part.isidentifier() for part in parts[3].split("."))
+            or "." not in parts[3]
+        ):
+            raise ValueError("unbound renewal implementation")
+        packages.add(parts[3].split(".")[0])
+        for inputs in (old_inputs, new_inputs):
+            _expand(
+                template,
+                {
+                    **inputs,
+                    "runtime": "/trusted/runtime",
+                    "project": "/trusted/project",
+                },
+            )
+
+    if len(packages) != 1:
+        raise ValueError("executor packages differ")
+
+
 def verify_renewal(
     previous: dict[str, Any], policy: dict[str, Any], report: dict[str, Any], peer: str
 ) -> dict[str, Any]:
@@ -267,29 +295,7 @@ def verify_renewal(
     ):
         raise ValueError("renewal inputs changed")
     templates = fields(rules["templates"], {"argv", "validator"})
-    packages: set[str] = set()
-    for template in templates.values():
-        parts = strings(template)
-        if (
-            len(parts) < 4
-            or parts[:3] != ("{runtime}", "-IB", "-m")
-            or any(not part.isidentifier() for part in parts[3].split("."))
-            or "." not in parts[3]
-        ):
-            raise ValueError("unbound renewal implementation")
-        packages.add(parts[3].split(".")[0])
-        for inputs in (old_inputs, new_inputs):
-            _expand(
-                template,
-                {
-                    **inputs,
-                    "runtime": "/trusted/runtime",
-                    "project": "/trusted/project",
-                },
-            )
-
-    if len(packages) != 1:
-        raise ValueError("executor packages differ")
+    _check_templates(templates, old_inputs, new_inputs)
 
     def identity(package: str) -> str:
         return _capability_fingerprint(
