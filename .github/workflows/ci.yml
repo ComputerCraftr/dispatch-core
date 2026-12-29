@@ -32,7 +32,8 @@ jobs:
       - if: runner.os == 'Linux'
         run: python -B -m verified_tooling.quality --gitlink verified_tooling
       - if: runner.os == 'Linux'
-        run: python -I -B -m pip install --no-compile --no-deps --only-binary=:all: setuptools==84.2.1
+        run: >-
+          python -I -B -m pip --isolated install --no-compile --no-deps --only-binary=:all: setuptools==84.2.1
       - if: runner.os == 'Linux'
         run: python -I -B tests/installed_runtime.py
       - run: python -B tests/run.py
