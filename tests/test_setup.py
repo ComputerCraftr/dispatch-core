@@ -157,15 +157,22 @@ class SetupTests(unittest.TestCase):
 
         interpreter = Path(sys.executable)
         if interpreter.stat().st_mode & 0o022:
+            import importlib.metadata
             import venv
 
             local = self.home / "bootstrap"
             venv.EnvBuilder(
-                with_pip=False, symlinks=False, system_site_packages=True
+                with_pip=False, symlinks=False, system_site_packages=False
             ).create(local)
             interpreter = local / "bin/python"
             self.assertFalse(interpreter.is_symlink())
             interpreter.chmod(0o700)
+            # Expose only the invoking installer package to this private copy.
+            pip_package = Path(
+                importlib.metadata.distribution("pip").locate_file("pip")
+            ).resolve(strict=True)
+            (site,) = (local / "lib").glob("python*/site-packages")
+            (site / "pip").symlink_to(pip_package, target_is_directory=True)
         source = Path(__file__).resolve().parents[1]
         wheel = self.home / "dispatch_core-0.1-py3-none-any.whl"
         records: list[tuple[str, str, str]] = []

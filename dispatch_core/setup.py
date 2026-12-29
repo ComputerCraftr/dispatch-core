@@ -331,6 +331,18 @@ def _supervise(argv: list[str], *, home: Path) -> tuple[int, bytes]:
             stderr=errors.fileno(),
         )
         check()
+        if status and "pip" in argv and "--python" in argv:
+            errors.seek(0)
+            detail = errors.read(1_048_577)
+            if b"No module named pip" in detail:
+                raise ValueError("bootstrap interpreter lacks pip")
+            if b"no such option: --python" in detail:
+                raise ValueError("bootstrap pip lacks --python support")
+            if b"not a supported wheel" in detail:
+                raise ValueError("wheel incompatible with interpreter")
+            raise ValueError(
+                f"offline wheel installation failed ({status}); stderr sha256={hashlib.sha256(detail).hexdigest()}"
+            )
         output.seek(0)
         return status, output.read(1_048_577)
 

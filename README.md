@@ -2,7 +2,9 @@
 
 A local Python package for handing bounded work to trusted callbacks and
 delivering authenticated results. It includes a worker, a client, a receiver
-and a recoverable notification journal. See the [CLI guide](docs/cli.md).
+and a recoverable notification journal. Start with [user installation](docs/setup.md)
+or the [CLI guide](docs/cli.md). For optional notifications see the
+[agent profile contract](docs/agent-profile.md).
 
 ## Run the controls
 
