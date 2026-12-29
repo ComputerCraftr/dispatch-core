@@ -1,7 +1,7 @@
 # Local dispatch CLI
 
 The CLI accepts commands only from an owner-only configuration file. `submit`
-compares every supplied argument with the selected target; it does not run the
+compares every supplied argument with the selected target. It does not run the
 command. `worker --once` claims one fitting task and runs it on the main thread
 under the process-group supervisor. A trusted validator reads the captured
 output and must exit successfully and emit a nonempty receipt on stdout.
@@ -10,18 +10,19 @@ The configuration file and queue directory must be private to the current user.
 Each target defines an absolute working directory, exact argv, an exact
 validator argv with one `{output}` argument, a timeout in seconds, a priority
 from 0 through 1000, and resource charges. Exclusive resource identifiers are
-exact strings. Charges govern admission; they do not impose operating-system
+exact strings. Charges govern admission. They do not impose operating-system
 CPU, memory, or disk limits. The timeout covers both command and validation.
 Output checks bound accepted stdout and stderr, but a file can grow between
-checks; use an external filesystem quota when a hard disk cap is required.
+checks. Use an external filesystem quota when a hard disk cap is required.
 
 This creates a private smoke configuration with one target. It uses the current
-Python interpreter as both command and validator; replace it with locally
+Python interpreter as both command and validator. Replace it with locally
 reviewed executables for actual work.
 
 ```sh
 DS_ROOT="$(mktemp -d)"
-export DS_ROOT="$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve())' "$DS_ROOT")"
+export DS_ROOT="$(python3 -c 'import pathlib,sys
+print(pathlib.Path(sys.argv[1]).resolve())' "$DS_ROOT")"
 chmod 700 "$DS_ROOT"
 python3 - <<'PY'
 import json, os, sys
@@ -36,7 +37,7 @@ config = {
         'smoke': {
             'argv': [python, '-B', '-c', "print('smoke')"],
             'validator': [python, '-B', '-c',
-                "import pathlib,sys; assert pathlib.Path(sys.argv[1]).read_bytes() == b'smoke\\n'; print('verified')",
+                "import pathlib,sys\nassert pathlib.Path(sys.argv[1]).read_bytes() == b'smoke\\n'\nprint('verified')",
                 '{output}'],
             'cwd': str(root), 'timeout': 20, 'priority': 1,
             'resources': {'cpu': 1, 'memory': 1, 'disk': 1, 'exclusive': []},
@@ -47,11 +48,12 @@ path = root / 'config.json'
 path.write_text(json.dumps(config), encoding='utf-8')
 path.chmod(0o600)
 PY
-PYTHON="$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.executable).resolve())')"
+PYTHON="$(python3 -c 'import pathlib,sys
+print(pathlib.Path(sys.executable).resolve())')"
 dispatch --config "$DS_ROOT/config.json" submit --target smoke -- "$PYTHON" -B -c "print('smoke')"
 ```
 
-Save the returned `task` value, then run:
+Set `TASK` to the returned `task` value, then run:
 
 ```sh
 dispatch --config "$DS_ROOT/config.json" worker --once
@@ -59,13 +61,13 @@ dispatch --config "$DS_ROOT/config.json" status "$TASK"
 ```
 
 A successful status has phase `qualified` and a receipt SHA-256. The receipt is
-stored in the queue database. Configuration changes change the target binding;
-a previously queued task cannot run under the changed target policy.
+stored in the queue database. Configuration changes change the target binding.
+A previously queued task cannot run under the changed target policy.
 
 `worker --once` exits when its single task finishes or when no task fits. To
 stop an active foreground worker, send it `SIGTERM` and wait for it to exit.
 The supervisor attempts to retire its process group. Interrupted or uncertain
-work remains held; it is not automatically retried. If a user-installed
+work remains held and is not automatically retried. If a user-installed
 launchd job owns a worker, remove the job with `launchctl bootout` and verify
 its process tree has retired before deciding how to recover the claim.
 
@@ -108,7 +110,37 @@ authorize a new job. The optional `domain_hex` selects the original key
 derivation domain for dedicated replay listeners. Keep all host settings and
 credentials outside the checkout.
 
-## Outbound-only worker
+## Blind discovery of routed work
+
+The owner configures a `routes` rule in the private receiver configuration with
+an absolute journal and approved versioned lanes. The worker has a private
+`worker.json` defining the corresponding locally approved targets and a
+`poller.json` naming that worker configuration, the private spool, allowed
+lanes, peer and TLS identity, and polling limits. The worker connects outbound.
+It does not need a listening socket or a ticket supplied on its command line.
+
+```sh
+python3 -IBu -m dispatch_core.poller --config /absolute/private/poller.json
+```
+
+The poller advertises its pinned worker identity, lane bindings and available
+capacity. The receiver selects a fitting approved offer. A lost response may
+return the same claim. Source identifiers and resource requests are checked by
+the worker's configured command and validator. Only an authenticated terminal
+receipt records the result. Missing or uncertain ownership remains held. See
+[expiry reconciliation](expiry-reconciliation.md).
+
+The owner can submit an approved source-aware lane using `dispatch --config
+/absolute/private/headless.json route --kind audit-v1`. Configure and review the
+same versioned workload contract on both hosts first, as described below. A
+reviewed contract or source commit does not prove that it is deployed or active.
+
+## Legacy single-request pull
+
+The separate `dispatch_core.remote` interface remains available for a single
+preauthorized ticket whose expected validator digest is known. It is not the
+blind-discovery poller and does not configure routed lanes.
+
 
 This mode supports a bounded job whose validated output digest is known
 in advance. Give each assignment a fresh 64-character random lowercase hex
