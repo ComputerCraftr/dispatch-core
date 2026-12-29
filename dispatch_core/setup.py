@@ -158,7 +158,7 @@ def _verify_contents(data: bytes) -> None:
             raise ValueError("wheel has runtime dependencies")
 
 
-def _private_json(path: Path) -> dict[str, object]:
+def private_json(path: Path) -> dict[str, object]:
     import json
 
     info = path.lstat()
@@ -216,7 +216,7 @@ def journal_paths(config: Path) -> tuple[Path, ...]:
         result.update(_intake_journals(path))
     headless = config / "headless.json"
     if headless.exists() or headless.is_symlink():
-        root = _private_json(headless).get("root")
+        root = private_json(headless).get("root")
         if not isinstance(root, str):
             raise ValueError("invalid headless journal root")
         result.add(_journal_path(str(Path(root) / "dispatch.sqlite")))
@@ -227,7 +227,7 @@ def _intake_journals(path: Path) -> set[Path]:
     from .cli import worker_journal
 
     result: set[Path] = set()
-    value = _private_json(path)
+    value = private_json(path)
     if value.get("schema") != "dispatch-intake-v1" or not isinstance(
         value.get("rules"), list
     ):
@@ -354,7 +354,7 @@ def _supervise(argv: list[str], *, home: Path) -> tuple[int, bytes]:
         return status, output.read(1_048_577)
 
 
-def _run(argv: list[str], *, home: Path) -> bytes:
+def run_tool(argv: list[str], *, home: Path) -> bytes:
     status, result = _supervise(argv, home=home)
     if status != 0:
         raise ValueError(f"installer tool failed: {status}")
@@ -371,7 +371,7 @@ def _verify_installed(python: Path, wheel: Path, *, home: Path) -> None:
         "print(pathlib.Path(dispatch_core.__file__).resolve().parent)"
     )
     location = Path(
-        _run([str(python), "-I", "-B", "-c", probe], home=home).decode().strip()
+        run_tool([str(python), "-I", "-B", "-c", probe], home=home).decode().strip()
     )
     if not location.is_relative_to(python.parent.parent.resolve(strict=True)):
         raise ValueError("installed module outside selected environment")
@@ -422,7 +422,7 @@ def stage_environment(
         raise ValueError("unsafe environment directory")
     final = versions / digest
     if final.exists() or final.is_symlink():
-        marker = _private_json(final / "install.json")
+        marker = private_json(final / "install.json")
         if marker != {
             "schema": "dispatch-install-v1",
             "revision": revision,
@@ -456,12 +456,12 @@ def _stage_version(
     import json
 
     stage = temp / "venv"
-    _run(
+    run_tool(
         [str(bootstrap), "-I", "-B", "-m", "venv", "--without-pip", str(stage)],
         home=home,
     )
     python = stage / "bin/python"
-    _run(
+    run_tool(
         [
             str(bootstrap),
             "-I",
@@ -541,7 +541,7 @@ def _service_files(
         paths.service,
         python,
         final,
-        _private_json,
+        private_json,
     )
 
 
@@ -549,7 +549,7 @@ def _existing_manifest(paths: Layout) -> dict[str, object] | None:
     marker = paths.state / "installation.json"
     if not marker.exists() and not marker.is_symlink():
         return None
-    value = _private_json(marker)
+    value = private_json(marker)
     if (
         set(value) != {"schema", "revision", "wheel_sha256", "role", "files"}
         or value.get("schema") != "dispatch-user-install-v1"
@@ -794,7 +794,7 @@ def status(
         or os.readlink(current) != "versions/" + digest
     ):
         raise ValueError("installed environment identity differs")
-    marker = _private_json(paths.data / "versions" / digest / "install.json")
+    marker = private_json(paths.data / "versions" / digest / "install.json")
     if marker != {
         "schema": "dispatch-install-v1",
         "revision": revision,

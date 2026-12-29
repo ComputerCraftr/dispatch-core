@@ -294,19 +294,19 @@ class SetupTests(unittest.TestCase):
                 ),
                 "unchanged",
             )
-            from dispatch_core.setup import _run
+            from dispatch_core.setup import run_tool
 
             headless_entry = paths.data / "venv/bin/dispatch-headless"
             self.assertTrue(headless_entry.is_file())
             self.assertNotIn(b".stage-", headless_entry.read_bytes())
             self.assertIn(b"dispatch_core.headless", headless_entry.read_bytes())
             self.assertEqual(
-                _run([str(headless_entry), "fixture path"], home=self.home).strip(),
+                run_tool([str(headless_entry), "fixture path"], home=self.home).strip(),
                 b"['fixture path']",
             )
             entry = paths.data / "venv/bin/dispatch"
             self.assertNotIn(b".stage-", entry.read_bytes())
-            self.assertIn(b"usage:", _run([str(entry), "--help"], home=self.home))
+            self.assertIn(b"usage:", run_tool([str(entry), "--help"], home=self.home))
             old_link = os.readlink(paths.data / "venv")
             old_marker = (paths.state / "installation.json").read_bytes()
             second_dir = self.home / "second"
