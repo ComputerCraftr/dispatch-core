@@ -241,6 +241,15 @@ def _callback(
     return execute
 
 
+def worker_journal(path: Path) -> Path:
+    """Validate every configured target without starting a worker or creating state."""
+    value = _read_config(path)
+    _budget(value["budget"])
+    for policy in value["targets"].values():
+        _target(policy)
+    return _path(value["root"]) / "dispatch.sqlite"
+
+
 def _configured(
     config_path: Path,
 ) -> tuple[Worker, dict[str, tuple[dict[str, Any], str]]]:

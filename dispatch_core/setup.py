@@ -119,6 +119,11 @@ def verify_wheel(path: Path, expected_sha256: str) -> str:
         or hashlib.sha256(data).hexdigest() != expected_sha256
     ):
         raise ValueError("wheel changed or digest mismatch")
+    _verify_contents(data)
+    return expected_sha256
+
+
+def _verify_contents(data: bytes) -> None:
     import io
 
     with zipfile.ZipFile(io.BytesIO(data)) as wheel:
@@ -151,7 +156,6 @@ def verify_wheel(path: Path, expected_sha256: str) -> str:
             for line in wheel.read(metadata[0]).splitlines()
         ):
             raise ValueError("wheel has runtime dependencies")
-    return expected_sha256
 
 
 def _private_json(path: Path) -> dict[str, object]:
@@ -187,41 +191,38 @@ def _private_json(path: Path) -> dict[str, object]:
     return cast(dict[str, object], value)
 
 
+def _journal_path(value: object) -> Path:
+    if not isinstance(value, str):
+        raise TypeError("invalid journal path")
+    path = Path(value)
+    if not path.is_absolute() or path.resolve(strict=True) != path:
+        raise ValueError("journal path is missing or linked")
+    return path
+
+
 def journal_paths(config: Path) -> tuple[Path, ...]:
     """Locate every referenced worker and receiver journal without reading secrets."""
     result: set[Path] = set()
 
-    def include(value: object) -> None:
-        if not isinstance(value, str):
-            raise TypeError("invalid journal path")
-        path = Path(value)
-        if not path.is_absolute() or path.resolve(strict=True) != path:
-            raise ValueError("journal path is missing or linked")
-        result.add(path)
-
-    def worker(path: Path) -> None:
-        from . import cli
-
-        value = cli._read_config(path)
-        cli._budget(value["budget"])
-        for policy in value["targets"].values():
-            cli._target(policy)
-        include(str(Path(value["root"]) / "dispatch.sqlite"))
+    from .cli import worker_journal
 
     for name in ("worker.json", "receive.json"):
         path = config / name
         if not path.exists() and not path.is_symlink():
             continue
         if name == "worker.json":
-            worker(path)
+            result.add(_journal_path(str(worker_journal(path))))
             continue
         value = _private_json(path)
         if value.get("schema") != "dispatch-intake-v1" or not isinstance(
             value.get("rules"), list
         ):
             raise ValueError("invalid receiver configuration")
-        for row in cast(list[object], value["rules"]):
-            if not isinstance(row, dict) or row.get("kind") not in (
+        for item in cast(list[object], value["rules"]):
+            if not isinstance(item, dict):
+                raise ValueError("expected a receiver rule")
+            row = cast(dict[str, object], item)
+            if row.get("kind") not in (
                 "pull",
                 "completion",
                 "replay",
@@ -229,14 +230,14 @@ def journal_paths(config: Path) -> tuple[Path, ...]:
             ):
                 raise ValueError("unsupported receiver rule")
             if row["kind"] != "enqueue":
-                include(row.get("journal"))
+                result.add(_journal_path(row.get("journal")))
             elif "journal" in row:
-                include(row["journal"])
+                result.add(_journal_path(row["journal"]))
             if row["kind"] == "enqueue":
                 target = row.get("config")
                 if not isinstance(target, str):
                     raise ValueError("missing target configuration")
-                worker(Path(target))
+                result.add(_journal_path(str(worker_journal(Path(target)))))
     return tuple(sorted(result))
 
 
@@ -614,17 +615,7 @@ def _ensure(path: Path, home: Path, overrides: dict[str, str]) -> None:
     private_directory(path, max(roots, key=lambda p: len(p.parts)))
 
 
-def _install(
-    home: Path,
-    platform: str,
-    wheel: Path,
-    digest: str,
-    revision: str,
-    *,
-    bootstrap: Path,
-    xdg: dict[str, str] | None = None,
-) -> str:
-    """Stage and register one stopped user service, preserving prior journals."""
+def _prepare_paths(home: Path, platform: str, xdg: dict[str, str] | None) -> Layout:
     overrides = (
         {}
         if xdg is None or platform != "linux"
@@ -643,6 +634,21 @@ def _install(
             raise ValueError("application directories must be private")
     if platform == "linux":
         _ensure(paths.config.parent / "autostart", home, overrides)
+    return paths
+
+
+def _install(
+    home: Path,
+    platform: str,
+    wheel: Path,
+    digest: str,
+    revision: str,
+    *,
+    bootstrap: Path,
+    xdg: dict[str, str] | None = None,
+) -> str:
+    """Stage and register one stopped user service, preserving prior journals."""
+    paths = _prepare_paths(home, platform, xdg)
     previous = _existing_manifest(paths)
     final = stage_environment(paths, wheel, digest, revision, bootstrap)
     current = paths.data / "venv"
@@ -664,6 +670,19 @@ def _install(
         or os.readlink(current) != "versions/" + str(previous["wheel_sha256"])
     ):
         raise ValueError("unmanaged current environment")
+    _switch(paths, platform, current, target, files, digest, revision)
+    return "installed"
+
+
+def _switch(
+    paths: Layout,
+    platform: str,
+    current: Path,
+    target: str,
+    files: dict[Path, bytes],
+    digest: str,
+    revision: str,
+) -> None:
     _service_down(paths, platform)
     journals = journal_paths(paths.config)
     backups = {path: path.read_bytes() if path.exists() else None for path in files}
@@ -699,21 +718,30 @@ def _install(
             )
         except BaseException:
             if changed:
-                if old_link is None:
-                    current.unlink(missing_ok=True)
-                else:
-                    _link(current, old_link)
-                for path, original in backups.items():
-                    if original is None:
-                        path.unlink(missing_ok=True)
-                    else:
-                        _atomic(path, original, 0o700 if path.name == "run" else 0o600)
-                if old_marker is None:
-                    marker_path.unlink(missing_ok=True)
-                else:
-                    _atomic(marker_path, old_marker, 0o600)
+                _rollback(current, old_link, backups, marker_path, old_marker)
             raise
-    return "installed"
+
+
+def _rollback(
+    current: Path,
+    old_link: str | None,
+    backups: dict[Path, bytes | None],
+    marker_path: Path,
+    old_marker: bytes | None,
+) -> None:
+    if old_link is None:
+        current.unlink(missing_ok=True)
+    else:
+        _link(current, old_link)
+    for path, original in backups.items():
+        if original is None:
+            path.unlink(missing_ok=True)
+        else:
+            _atomic(path, original, 0o700 if path.name == "run" else 0o600)
+    if old_marker is None:
+        marker_path.unlink(missing_ok=True)
+    else:
+        _atomic(marker_path, old_marker, 0o600)
 
 
 def status(
