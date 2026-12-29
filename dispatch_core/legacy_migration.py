@@ -28,14 +28,15 @@ def inspect(
     validator = strings(old["validator"])
     if len(argv) != 13 or len(validator) != 14:
         raise ValueError("unsupported legacy command length")
-    runtime, cwd, origin, anchor = argv[0], argv[5], argv[7], argv[9]
+    runtime, repository, origin, anchor = argv[0], argv[5], argv[7], argv[9]
+    cwd = old["cwd"]
     prefix = (
         runtime,
         "-IB",
         "-m",
         MODULE,
         "--repo",
-        cwd,
+        repository,
         "--origin",
         origin,
         "--anchor",
@@ -45,8 +46,11 @@ def inspect(
     )
     if (
         not runtime.startswith("/")
+        or not isinstance(cwd, str)
         or not cwd.startswith("/")
-        or cwd != old["cwd"]
+        or not repository.startswith("/")
+        or ".." in cwd.split("/")
+        or ".." in repository.split("/")
         or argv != (*prefix, "audit")
         or validator != (*prefix, "validate", "{output}")
     ):
@@ -73,7 +77,7 @@ def inspect(
         "-m",
         MODULE,
         "--repo",
-        "{project}",
+        "{project}" if repository == cwd else repository,
         "--origin",
         "{origin}",
         "--anchor",

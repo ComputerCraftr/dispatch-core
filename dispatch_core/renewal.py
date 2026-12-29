@@ -319,6 +319,23 @@ def renew(config: Path, lane: str) -> None:
     _publish(worker, routing.encode(data))
 
 
+def _legacy_project(old: dict[str, Any]) -> Path:
+    project = Path(old["cwd"])
+    repository = Path(old["argv"][5])
+    if (
+        str(project) != old["cwd"]
+        or str(repository) != old["argv"][5]
+        or any(
+            not path.is_absolute()
+            or path.resolve(strict=True) != path
+            or not path.is_dir()
+            for path in (project, repository)
+        )
+    ):
+        raise ValueError("noncanonical migration project or repository")
+    return project
+
+
 def migrate_legacy(config: Path, lane: str, binding: str) -> None:
     """Provision one explicitly approved legacy connectivity lane while drained."""
     cfg = setup.private_json(config)
@@ -338,9 +355,7 @@ def migrate_legacy(config: Path, lane: str, binding: str) -> None:
         workloads.resolve(lane, target, producer=False)
         return
     old, _, templates = legacy_migration.inspect(lane, target, binding)
-    project = Path(old["cwd"])
-    if project.resolve(strict=True) != project or not project.is_dir():
-        raise ValueError("noncanonical migration project")
+    project = _legacy_project(old)
     directory_value = cfg.get("legacy_contract_dir")
     if not isinstance(directory_value, str):
         raise ValueError("missing private migration contract directory")

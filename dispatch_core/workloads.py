@@ -328,6 +328,44 @@ def verify_renewal(
     return {**new, "executor": identity(rules["package"])}
 
 
+def _separate_repo(templates: dict[str, object], inputs: dict[str, str]) -> bool:
+    """Admit only fixed source-audit templates with a literal canonical repo."""
+    if set(inputs) != {"origin", "anchor"}:
+        return False
+    argv = strings(templates["argv"])
+    validator = strings(templates["validator"])
+    if "{project}" in argv and "{project}" in validator:
+        return False
+    if len(argv) != 13 or len(validator) != 14:
+        raise ValueError("invalid separate source repository")
+    repo = Path(argv[5])
+    prefix = (
+        "{runtime}",
+        "-IB",
+        "-m",
+        "verified_tooling.git_support.source_revision",
+        "--repo",
+        str(repo),
+        "--origin",
+        "{origin}",
+        "--anchor",
+        "{anchor}",
+        "--input-env",
+        "DISPATCH_PARAMETERS_FILE",
+    )
+    if (
+        not repo.is_absolute()
+        or ".." in repo.parts
+        or str(repo) != argv[5]
+        or repo.resolve(strict=True) != repo
+        or not repo.is_dir()
+        or argv != (*prefix, "audit")
+        or validator != (*prefix, "validate", "{output}")
+    ):
+        raise ValueError("invalid separate source repository")
+    return True
+
+
 def resolve(lane: str, value: object, *, producer: bool) -> dict[str, Any]:
     """The manifest contains no command. Local argv templates are digest-checked."""
     role = "producer" if producer else "executor"
@@ -357,7 +395,23 @@ def resolve(lane: str, value: object, *, producer: bool) -> dict[str, Any]:
         if not path.is_absolute() or ".." in path.parts:
             raise ValueError("invalid local capability path")
         values[key] = str(path)
-    commands = {n: _expand(local[n], values) for n in names}
+    separate_repo = not producer and _separate_repo(
+        templates, contract_inputs(contract["inputs"])
+    )
+    if separate_repo:
+        replacement = {
+            "{runtime}": values["runtime"],
+            "{origin}": values["origin"],
+            "{anchor}": values["anchor"],
+        }
+        commands = {
+            n: list(
+                arguments([replacement.get(part, part) for part in strings(local[n])])
+            )
+            for n in names
+        }
+    else:
+        commands = {n: _expand(local[n], values) for n in names}
     for argv in commands.values():
         checked_input_tool(argv, local["executable_sha256"])
     caps = contract["caps"]

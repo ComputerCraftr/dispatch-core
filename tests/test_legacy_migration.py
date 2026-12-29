@@ -362,12 +362,14 @@ class LegacyMigrationTests(unittest.TestCase):
             root = Path(tmp).resolve()
             project = root / "project"
             project.mkdir()
+            repository = root / "repository"
+            repository.mkdir()
             contract_dir = root / "contracts"
             contract_dir.mkdir(mode=0o700)
             raw = copy.deepcopy(self.raw)
             raw["cwd"] = str(project)
-            raw["argv"][5] = str(project)
-            raw["validator"][5] = str(project)
+            raw["argv"][5] = str(repository)
+            raw["validator"][5] = str(repository)
             binding = workloads.fingerprint([self.lane, raw])
             registered = {
                 "contract_sha256": "e" * 64,
@@ -422,6 +424,9 @@ class LegacyMigrationTests(unittest.TestCase):
                     dict[str, dict[str, Any]], setup.private_json(worker)["targets"]
                 )[self.lane]
                 self.assertIn("contract_sha256", updated)
+                self.assertEqual(updated["project"], str(project))
+                self.assertEqual(updated["argv"][5], str(repository))
+                self.assertEqual(updated["validator"][5], str(repository))
                 self.assertEqual(
                     setup.private_json(Path(updated["contract"]))["lane"], self.lane
                 )
@@ -513,11 +518,16 @@ class LegacyMigrationTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
-            project, producer_project, contract_dir = (
+            project, repository, producer_project, contract_dir = (
                 root / name
-                for name in ("worker-project", "producer-project", "contracts")
+                for name in (
+                    "worker-project",
+                    "repository",
+                    "producer-project",
+                    "contracts",
+                )
             )
-            for directory in (project, producer_project, contract_dir):
+            for directory in (project, repository, producer_project, contract_dir):
                 directory.mkdir(mode=0o700)
             server, client = (
                 ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER),
@@ -531,7 +541,7 @@ class LegacyMigrationTests(unittest.TestCase):
             key = os.urandom(32)
             old = copy.deepcopy(self.raw)
             old["cwd"] = str(project)
-            old["argv"][5] = old["validator"][5] = str(project)
+            old["argv"][5] = old["validator"][5] = str(repository)
             binding = workloads.fingerprint([self.lane, old])
             _, inputs, templates = legacy_migration.inspect(self.lane, old, binding)
             source_template = [
@@ -714,8 +724,41 @@ class LegacyMigrationTests(unittest.TestCase):
             self.assertEqual(
                 target["contract_sha256"], setup.private_json(active)["contract_sha256"]
             )
-            workloads.resolve(self.lane, target, producer=False)
+            resolved = workloads.resolve(self.lane, target, producer=False)
+            self.assertEqual(resolved["cwd"], str(project))
+            self.assertEqual(resolved["argv"][5], str(repository))
+            self.assertEqual(resolved["validator"][5], str(repository))
             workloads.resolve(self.lane, setup.private_json(active), producer=True)
+            for field in ("cwd", "repo"):
+                changed = copy.deepcopy(old)
+                if field == "cwd":
+                    changed["cwd"] = str(repository)
+                else:
+                    changed["argv"][5] = changed["validator"][5] = str(project)
+                with (
+                    self.subTest(field=field),
+                    self.assertRaisesRegex(
+                        ValueError, "legacy target binding mismatch"
+                    ),
+                ):
+                    legacy_migration.inspect(self.lane, changed, binding)
+            changed_target = copy.deepcopy(target)
+            changed_target["argv"][5] = str(project)
+            changed_target["validator"][5] = str(project)
+            with self.assertRaisesRegex(ValueError, "wrong local capability"):
+                workloads.resolve(self.lane, changed_target, producer=False)
+            moved = root / "moved-repository"
+            repository.rename(moved)
+            repository.symlink_to(moved, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "separate source repository"):
+                workloads.resolve(self.lane, target, producer=False)
+            repository.unlink()
+            moved.rename(repository)
+            moved_project = root / "moved-project"
+            project.rename(moved_project)
+            project.symlink_to(moved_project, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "noncanonical project"):
+                workloads.resolve(self.lane, target, producer=False)
 
     def test_manual_entrypoint_requires_operator_approval_and_lock(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
