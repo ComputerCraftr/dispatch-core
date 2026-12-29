@@ -306,14 +306,18 @@ def verify_renewal(
         contract_inputs(old["inputs"]),
         contract_inputs(new["inputs"]),
     )
+    templates = fields(rules["templates"], {"argv", "validator"})
+    legacy = set(old_inputs) == {"origin", "anchor"} and _separate_repo(
+        templates, old_inputs, local=False
+    )
     if (
-        not {"origin", "anchor", "selection"} <= old_inputs.keys()
+        (not legacy and not {"origin", "anchor", "selection"} <= old_inputs.keys())
         or old_inputs.keys() != new_inputs.keys()
         or any(old_inputs[k] != new_inputs[k] for k in old_inputs if k != "selection")
     ):
         raise ValueError("renewal inputs changed")
-    templates = fields(rules["templates"], {"argv", "validator"})
-    _check_templates(templates, old_inputs, new_inputs)
+    if not legacy:
+        _check_templates(templates, old_inputs, new_inputs)
 
     def identity(package: str) -> str:
         return capability_fingerprint(
@@ -328,7 +332,9 @@ def verify_renewal(
     return {**new, "executor": identity(rules["package"])}
 
 
-def _separate_repo(templates: dict[str, object], inputs: dict[str, str]) -> bool:
+def _separate_repo(
+    templates: dict[str, object], inputs: dict[str, str], *, local: bool = True
+) -> bool:
     """Admit only fixed source-audit templates with a literal canonical repo."""
     if set(inputs) != {"origin", "anchor"}:
         return False
@@ -357,8 +363,7 @@ def _separate_repo(templates: dict[str, object], inputs: dict[str, str]) -> bool
         not repo.is_absolute()
         or ".." in repo.parts
         or str(repo) != argv[5]
-        or repo.resolve(strict=True) != repo
-        or not repo.is_dir()
+        or (local and (repo.resolve(strict=True) != repo or not repo.is_dir()))
         or argv != (*prefix, "audit")
         or validator != (*prefix, "validate", "{output}")
     ):

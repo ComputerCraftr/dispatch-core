@@ -305,8 +305,11 @@ def renew(config: Path, lane: str) -> None:
     for key in ("schema", "caps", "lane", "capability", "exclusive", "priority"):
         if previous[key] != contract[key]:
             raise ValueError("changed operating policy")
-    old = fields(previous["inputs"], {"origin", "anchor", "selection"})
-    new = fields(contract["inputs"], set(old))
+    keys = set(workloads.contract_inputs(previous["inputs"]))
+    if keys not in ({"origin", "anchor"}, {"origin", "anchor", "selection"}):
+        raise ValueError("invalid renewal inputs")
+    old = fields(previous["inputs"], keys)
+    new = fields(contract["inputs"], keys)
     if (
         contract["revision"] != int(str(previous["revision"])) + 1
         or old["origin"] != new["origin"]

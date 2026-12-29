@@ -111,6 +111,40 @@ class LegacyMigrationTests(unittest.TestCase):
         previous["project"] = self.report["registered_project"]
         self.row = (self.peer, "prior-v1", 3, "e" * 64, workloads.fingerprint(previous))
 
+    def test_legacy_separate_path_renewal_preserves_exact_template(self) -> None:
+        raw = dict(self.raw, cwd="/tmp/other-working-directory")
+        binding = workloads.fingerprint([self.lane, raw])
+        _, _, templates = legacy_migration.inspect(self.lane, raw, binding)
+        old = dict(self.contract)
+        old["executor"] = workloads.capability_fingerprint(
+            templates,
+            self.report["project"],
+            self.report["runtime"],
+            {k: self.report["package"] for k in templates},
+        )
+        fresh = dict(old)
+        fresh.pop("executor")
+        fresh["revision"] = 2
+        policy = {
+            "peer": self.peer,
+            "previous_package": self.report["package"],
+            "package": "1" * 64,
+            "release": self.report["release"],
+            "templates": templates,
+            "contract": fresh,
+        }
+        report = {k: self.report[k] for k in ("peer", "release", "project", "runtime")}
+        report["package"] = policy["package"]
+        renewed = workloads.verify_renewal(old, policy, report, self.peer)
+        self.assertEqual(renewed["lane"], self.lane)
+        self.assertEqual(renewed["inputs"], self.contract["inputs"])
+        for field, value in (("--repo", "/other"), ("--anchor", "tampered")):
+            altered = copy.deepcopy(policy)
+            index = altered["templates"]["argv"].index(field) + 1
+            altered["templates"]["argv"][index] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                workloads.verify_renewal(old, altered, report, self.peer)
+
     def test_exact_binding_and_registration(self) -> None:
         self.assertEqual(
             legacy_migration.verify(
