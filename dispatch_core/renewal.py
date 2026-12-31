@@ -370,6 +370,11 @@ def accept_stage(
     return raw
 
 
+def _local_project(producer: dict[str, object]) -> Path | None:
+    path = producer.get("project")
+    return Path(path) if isinstance(path, str) else None
+
+
 def _registered_response(
     journal: Path,
     peer: str,
@@ -429,10 +434,16 @@ def _registered_response(
             ):
                 raise ValueError("invalid authenticated legacy templates")
             checked_policy = policy | {"templates": templates}
-        contract = workloads.verify_renewal(previous, checked_policy, report, peer)
         producer = setup.private_json(Path(str(trusted["producer"])))
         if producer["contract_sha256"] != workloads.fingerprint(previous):
             raise ValueError("unbound producer")
+        contract = workloads.verify_renewal(
+            previous,
+            checked_policy,
+            report,
+            peer,
+            project=_local_project(producer),
+        )
         fresh = _materialize(producer, contract, producer=True)
         raw = routing.encode(contract)
         if len(raw) > 8160:
@@ -607,7 +618,7 @@ def renew(config: Path, lane: str) -> None:
         or old["anchor"] != new["anchor"]
     ):
         raise ValueError("wrong renewal authority")
-    workloads.portable_scope(previous, contract)
+    workloads.portable_scope(previous, contract, project=project)
     targets[lane] = _materialize(local, contract, producer=False)
     if routing.encode(setup.private_json(worker)) != before:
         raise ValueError("worker settings changed")

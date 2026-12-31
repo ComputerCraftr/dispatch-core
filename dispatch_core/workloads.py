@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import subprocess
 import sys
 import sysconfig
 from collections.abc import Mapping
@@ -248,7 +249,9 @@ def _check_templates(
         raise ValueError("executor packages differ")
 
 
-def portable_scope(previous: dict[str, Any], successor: dict[str, Any]) -> None:
+def portable_scope(
+    previous: dict[str, Any], successor: dict[str, Any], *, project: Path | None = None
+) -> None:
     """An inventory renewal cannot add modules, alter budgets or replace a driver."""
     if previous["capability"] != "portable-check-v1":
         return
@@ -278,6 +281,9 @@ def portable_scope(previous: dict[str, Any], successor: dict[str, Any]) -> None:
     verify_selection(new["selection"], previous["caps"], False)
     before = json.loads(old["selection"])
     after = json.loads(new["selection"])
+    if before.get("inventory_mode") == "source-v2":
+        _verify_ceiling(before, after, old, project)
+        return
     if (
         before["driver"] != "unittest"
         or "inventory_mode" in before
@@ -292,10 +298,65 @@ def portable_scope(previous: dict[str, Any], successor: dict[str, Any]) -> None:
         raise ValueError("portable module or anchor scope changed")
 
 
+def _verify_ceiling(
+    before: dict[str, Any],
+    after: dict[str, Any],
+    inputs: dict[str, str],
+    project: Path | None,
+) -> None:
+    from verified_tooling.git_support.portable_check import verify_tooling_pin
+    from verified_tooling.git_support.source_revision import Repository
+
+    if (
+        project is None
+        or before["driver"] != "unittest"
+        or before["approved_pin"] == after.get("approved_pin")
+        or fingerprint(before | {"approved_pin": after.get("approved_pin")})
+        != fingerprint(after)
+    ):
+        raise ValueError("portable ceiling scope changed")
+    # Treat the prior ceiling as the lower bound for this transition. The
+    # shared verifier checks floor <= prior <= successor <= published main.
+    try:
+        verify_tooling_pin(
+            Repository(project, inputs["origin"], inputs["anchor"]),
+            after,
+            before["approved_pin"],
+        )
+    except subprocess.SubprocessError as exc:
+        raise ValueError("unverified tooling history") from exc
+
+
+def _release_contract(old: dict[str, Any], rules: dict[str, Any]) -> dict[str, Any]:
+    expected = old | {"revision": old["revision"] + 1}
+    if "reviewed_pin" not in rules:
+        return expected
+    pin = rules["reviewed_pin"]
+    if (
+        old["capability"] != "portable-check-v1"
+        or not isinstance(pin, str)
+        or not re.fullmatch("[0-9a-f]{40}", pin)
+    ):
+        raise ValueError("invalid reviewed ceiling")
+    inputs = contract_inputs(old["inputs"])
+    selection = json.loads(inputs["selection"])
+    if (
+        selection.get("inventory_mode") != "source-v2"
+        or selection["approved_pin"] == pin
+    ):
+        raise ValueError("invalid ceiling predecessor")
+    updated = json.dumps(
+        selection | {"approved_pin": pin}, sort_keys=True, separators=(",", ":")
+    )
+    return expected | {"inputs": inputs | {"selection": updated}}
+
+
 def renewal_fields(policy: dict[str, Any]) -> dict[str, Any]:
     keys = {"peer", "previous_package", "package", "release", "templates", "contract"}
     if "previous_release" in policy:
         keys.add("previous_release")
+        if "reviewed_pin" in policy:
+            keys.add("reviewed_pin")
     return fields(policy, keys)
 
 
@@ -334,13 +395,18 @@ def _verify_peer(
             or not re.fullmatch("[0-9a-f]{64}", prior)
             or prior == rules["release"]
             or fingerprint(new | {"executor": old["executor"]})
-            != fingerprint(old | {"revision": old["revision"] + 1})
+            != fingerprint(_release_contract(old, rules))
         ):
             raise ValueError("release-only renewal changed workload")
 
 
 def verify_renewal(
-    previous: dict[str, Any], policy: dict[str, Any], report: dict[str, Any], peer: str
+    previous: dict[str, Any],
+    policy: dict[str, Any],
+    report: dict[str, Any],
+    peer: str,
+    *,
+    project: Path | None = None,
 ) -> dict[str, Any]:
     """Verify a trusted fresh report against an explicitly preapproved renewal."""
     old = renewal_contract(previous, executor=True)
@@ -400,7 +466,7 @@ def verify_renewal(
 
     if identity(rules["previous_package"]) != old["executor"]:
         raise ValueError("previous executor mismatch")
-    portable_scope(old, new)
+    portable_scope(old, new, project=project)
     return {**new, "executor": identity(rules["package"])}
 
 

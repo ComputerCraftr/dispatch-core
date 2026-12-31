@@ -142,6 +142,65 @@ class RenewalTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_renewal(self.old, policy, report | {"runtime": "1" * 64}, peer)
 
+    def test_only_reviewed_descendant_can_raise_inventory_ceiling(self) -> None:
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from dispatch_core import routing
+
+        project = Path.cwd()
+        selection = dict(
+            modules=["checks.test_source"],
+            driver="unittest",
+            python="3.14",
+            dependency="Example==1.0",
+            ids_sha256="a" * 64,
+            pin="b" * 40,
+            expected_count=1,
+            caps=self.old["caps"],
+            inventory_mode="source-v2",
+            approved_pin="c" * 40,
+            tooling_origin="https://github.com/example/tools.git",
+        )
+        pin = "d" * 40
+        inputs = dict(origin="https://github.com/example/source.git", anchor="a" * 40)
+        old = self.old | dict(
+            capability="portable-check-v1",
+            inputs=inputs | dict(selection=routing.encode(selection).decode()),
+        )
+        contract = {k: v for k, v in old.items() if k != "executor"}
+        contract.update(
+            revision=3,
+            inputs=inputs
+            | dict(
+                selection=routing.encode(selection | dict(approved_pin=pin)).decode()
+            ),
+        )
+        policy = self.policy | dict(
+            previous_release="8" * 64, package=self.old_package, contract=contract
+        )
+        report = self.report | dict(package=self.old_package)
+        peer = report["peer"]
+        for bad in (policy, policy | dict(reviewed_pin="a" * 40)):
+            with self.assertRaises(ValueError):
+                verify_renewal(old, bad, report, peer, project=project)
+        policy["reviewed_pin"] = pin
+        with (
+            patch("verified_tooling.git_support.source_revision.Repository"),
+            patch(
+                "verified_tooling.git_support.portable_check.verify_tooling_pin"
+            ) as check,
+        ):
+            result = verify_renewal(old, policy, report, peer, project=project)
+            self.assertEqual(result["inputs"], contract["inputs"])
+            self.assertEqual(check.call_args.args[2], selection["approved_pin"])
+            self.assertEqual(check.call_args.args[1]["approved_pin"], pin)
+            check.side_effect = ValueError("unpublished or stale")
+            with self.assertRaisesRegex(ValueError, "unpublished"):
+                verify_renewal(old, policy, report, peer, project=project)
+            with self.assertRaises(ValueError):
+                verify_renewal(old, policy, report, peer)
+
     def test_contract_and_template_refusals(self) -> None:
         for field, value in (
             ("lane", "other"),
