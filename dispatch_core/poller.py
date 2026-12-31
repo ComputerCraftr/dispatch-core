@@ -711,6 +711,42 @@ def refresh_drained_lanes(
     return time.monotonic() + 60
 
 
+def _pull_idle(
+    config: Path,
+    journal: Path,
+    pull: object,
+    pull_at: float,
+    busy: bool,
+    found: bool,
+    free: int,
+) -> tuple[object, float]:
+    if (
+        pull is not None
+        and not busy
+        and not found
+        and free > 0
+        and time.monotonic() >= pull_at
+    ):
+        from . import review_pull
+
+        try:
+            if not isinstance(pull, str) or not Path(pull).is_absolute():
+                raise ValueError("invalid return policy path")
+            if review_pull.exchange(config, journal, Path(pull)):
+                pull = None
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            sqlite3.Error,
+            subprocess.SubprocessError,
+        ) as error:
+            print(f"Source return held ({type(error).__name__})", file=sys.stderr)
+            pull_at = time.monotonic() + 60
+    return pull, pull_at
+
+
 def _loop(config: Path, settings: Settings) -> None:
     journal = settings.spool / "poller.sqlite"
     children: dict[str, subprocess.Popen[bytes]] = {}
@@ -719,6 +755,8 @@ def _loop(config: Path, settings: Settings) -> None:
     delay = settings.poll_seconds
     bindings = _open_status(config, settings, journal)
     review_at = 0.0
+    pull = setup.private_json(config).get("review_pull")
+    pull_at = 0.0
     try:
         while True:
             if fatal.is_set():
@@ -752,6 +790,15 @@ def _loop(config: Path, settings: Settings) -> None:
             else:
                 delay = min(settings.max_backoff_seconds, delay * 1.5)
             _exchange_status(config, journal, bindings)
+            pull, pull_at = _pull_idle(
+                config,
+                journal,
+                pull,
+                pull_at,
+                bool(children),
+                discovered is not None,
+                free,
+            )
             fatal.wait(random.SystemRandom().uniform(delay * 0.8, delay))
     finally:
         for stop, _ in beats.values():

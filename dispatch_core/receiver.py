@@ -244,6 +244,23 @@ def serve(config_path: Path) -> None:
                 journal, cfg["peer_pin"], key, spec["lane"], Path(spec["authority"])
             ),
         )
+    if "review_export" in cfg:
+        from . import review_pull
+
+        export = fields(cfg["review_export"], {"journal", "authority", "bundle"})
+        journal = Path(export["journal"])
+        if journal not in journals:
+            raise ValueError("unapproved review export journal")
+        handlers += (
+            review_pull.handler(
+                journal,
+                cfg["local_pin"],
+                cfg["peer_pin"],
+                key,
+                Path(export["authority"]),
+                Path(export["bundle"]),
+            ),
+        )
     review_prefix = None
     for review in cfg.get("source_reviews", []):
         from .review import PREFIX
