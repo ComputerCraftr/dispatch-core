@@ -160,16 +160,44 @@ Before admission the host authority needs the following inputs.
   within 650 seconds from the original start, including seal checks. Only
   after successful supervisor retirement can review use the final 30 seconds
   of the 680-second budget. A shorter authenticated deadline takes precedence.
-* The independent native verifier must obtain the actual graph bytes,
-  kernel and AFP captures, theory identities, findings and exit statuses
-  from protected observations. Call `guardian_review.publish_native` with
-  the current permit, VT Observation, dependency bytes and ordered pairs of
-  kernel and AFP bytes. It validates the independent scope and capture hashes,
-  writes evidence once and records the observation document last. It never
-  creates an acceptance marker. Review requires this publication to be
-  complete when the supervisor returns. Retain interrupted publications.
-  Only VT accept_review can grant credit after checking the retirement fence.
+* The isolated supervisor requires a local `VerifierPeer` before starting
+  the proof forest. The command line has no provider and refuses execution.
+  A future reviewed host launcher must pin the separate verifier with
+  `pin_launcher` at spawn, retain its pidfd and supply the controller end
+  of its private Unix sequenced-packet channel. Never accept these values
+  from an offer. The peer must connect after dropping privileges. The
+  controller checks the kernel peer UID, pidfd, start time, boot and
+  admission identity at setup and around result collection.
+* Provision a protected `native` directory beneath the guardian state root.
+  Each generation reserves a fresh private log directory. The trusted
+  adapter must broker verifier-only database access and seal the exact
+  output inode under root ownership before review. Never run Java or ML
+  as root or make the directory job-writable. Forward each live setup
+  synchronously and drain callbacks before retirement. Bound all adapter
+  I/O by the current permit. Read the UUID through Isabelle
+  `Store.read_build_uuid` on the supplied private database only.
+* After retirement, `Capture.publish` joins the VT target frames with the
+  independently enrolled graph and seven mandatory rules. Publication
+  records the observation last. The supervisor renews the original lease
+  before final review. Only VT `accept_review` can grant credit.
 
-These interfaces do not install the export authority or acquire native
-observations. Keep execution disabled until both producers are independently
-qualified and the operator approves the host provisioning and isolation trials.
+### Required isolation trials before activation
+
+For Isabelle2026 `096842708b28`, inspect `src/Pure/ML/ml_process.scala`
+and `src/Pure/System/{scala.scala,isabelle_system.ML}`. The stock launcher
+copies the environment, exposes process options including Bash server
+credentials and supports ML calls into Scala services. A private socket
+alone cannot separate these authorities.
+
+Before enabling the provider, verify the sealed JVM image and restrict its
+protocol handlers and callable services to the reviewed set. In a disposable
+trial prove that ML cannot invoke privileged JVM or Bash services, read the
+verifier process state, inherit secrets or control descriptors, write the
+private database, or modify the read-only parent heaps. Give the verifier
+and ML separate unprivileged identities and isolated process environments.
+Check for denied access with disposable canaries. Require a fresh target,
+reject a cached target without setup, and repeat with a revoked peer and
+a surviving independent sibling as described in the
+[VT qualification procedure](../verified_tooling/docs/guardian-service.md).
+The host launcher, protected database handoff and these trials still require
+separate provisioning and operator approval.

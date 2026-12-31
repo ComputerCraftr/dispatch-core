@@ -22,6 +22,7 @@ from verified_tooling.process.process_group import run_group
 from . import guardian_binding as bridge
 from . import lease_guard, routing, setup
 from .fields import fields, pairs, strings
+from .guardian_capture import Capture
 
 ETC = Path("/etc/dispatch-guardian")
 PYTHON = Path("/opt/dispatch-guardian/venv/bin/python")
@@ -148,6 +149,17 @@ def supervise_isolated(
 
     fd = conn.fileno()
     end = execution_until(admission.started_ns)
+    if admission.verifier is None:
+        raise PermissionError("isolated native verifier unavailable")
+    peer = admission.verifier
+    control, proof, _, _ = host_policy()
+    if control != admission.control_uid:
+        raise PermissionError("changed controller account")
+    capture = Capture(
+        refresh(),
+        peer.verifier,
+        lambda: peer.authenticate(admission.offer, control, proof),
+    )
     remaining = (end - time.monotonic_ns()) / 1e9
     if remaining <= 0:
         raise lease_guard.LeaseLost("no remaining supervision budget")
@@ -172,6 +184,8 @@ def supervise_isolated(
     if status:
         raise RuntimeError("isolated supervisor did not retire successfully")
     execution_until(admission.started_ns)
+    permit = refresh(retired=True)
+    capture.publish(permit)
     permit = refresh(retired=True)
     review(permit, pwd.getpwuid(admission.control_uid).pw_gid)
     return 0

@@ -200,13 +200,49 @@ class AdmissionTests(unittest.TestCase):
 
         with (
             socket.socket() as conn,
+            patch.object(
+                entry, "host_policy", return_value=(os.getuid(), 222, 222, 64)
+            ),
+            patch.object(entry, "Capture"),
             patch.object(entry, "run_group", side_effect=supervise),
             patch.object(service, "revoke_authorized") as revoke,
             patch.object(guardian_review, "review") as review,
         ):
             with self.assertRaisesRegex(TimeoutError, "review reserve"):
                 entry.supervise_isolated(
-                    conn, Mock(started_ns=self.start), Mock(return_value=permit)
+                    conn,
+                    Mock(started_ns=self.start, control_uid=os.getuid()),
+                    Mock(return_value=permit),
                 )
             revoke.assert_called_once_with(permit)
+            review.assert_not_called()
+
+    def test_no_verifier_no_execution(self) -> None:
+        with socket.socket() as channel, patch.object(entry, "run_group") as run:
+            with self.assertRaisesRegex(PermissionError, "verifier unavailable"):
+                entry.supervise_isolated(
+                    channel, Mock(started_ns=self.start, verifier=None), Mock()
+                )
+            run.assert_not_called()
+
+    def test_lease_loss_after_publication_blocks_credit(self) -> None:
+        permit = Mock(deadline_ns=self.start + guardian_binding.TOTAL_NS)
+        refresh = Mock(side_effect=[permit, permit, lease_guard.LeaseLost("expired")])
+        with (
+            socket.socket() as channel,
+            patch.object(
+                entry, "host_policy", return_value=(os.getuid(), 222, 222, 64)
+            ),
+            patch.object(entry, "Capture") as capture,
+            patch.object(entry, "run_group", return_value=0),
+            patch.object(guardian_review, "review") as review,
+        ):
+            with self.assertRaises(lease_guard.LeaseLost):
+                entry.supervise_isolated(
+                    channel,
+                    Mock(started_ns=self.start, control_uid=os.getuid()),
+                    refresh,
+                )
+            capture.return_value.publish.assert_called_once_with(permit)
+            refresh.assert_called_with(retired=True)
             review.assert_not_called()

@@ -8,8 +8,9 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from dispatch_core import guardian_capture as bridge
 from dispatch_core import guardian_review as review
 from verified_tooling.git_support import guardian_observer as observer
 from verified_tooling.git_support.source_revision import wire
@@ -217,3 +218,109 @@ class GuardianReviewTests(unittest.TestCase):
         self.assertEqual((target / "dependencies").read_bytes(), self.deps)
         self.assertFalse((target / "observation.json").exists())
         self.accept.assert_not_called()
+
+    def armed(self) -> tuple[bridge.Capture, Mock, Path]:
+        folder = self.root / "slot/input"
+        folder.mkdir(parents=True)
+        (folder / "request").write_bytes(self.request)
+        (self.root / "native").mkdir()
+        graph = wire(
+            [
+                "isabelle-dependencies-v1",
+                ["One"],
+                [["One", list[str](), "1" * 64, [["One.A", list[str]()]]]],
+            ]
+        ).rstrip()
+        self.scope["dependencies_sha256"] = digest(graph)
+        uuid = "4efed636-41ee-4724-a3ac-329a48381f02"
+        packet = wire(
+            [
+                "isabelle-target-v1",
+                "One",
+                uuid,
+                0,
+                list(bridge.MANDATORY),
+                0,
+                0,
+                [["One.A", "a" * 64, "b" * 64, list[str]()]],
+            ]
+        ).rstrip()
+        peer = Mock(spec=bridge.Verifier)
+        peer.result.return_value = bridge.NativeResult(graph, 0, ((uuid, packet),))
+        peer.read_build_uuid.return_value = uuid
+        fence = self.permit.request.encode() + b":" + b"8" * 64
+        self.enterContext(
+            patch.object(service, "running_execution", return_value=fence)
+        )
+        self.enterContext(
+            patch.object(service, "retired_execution", return_value=fence)
+        )
+        self.authenticate = Mock()
+        capture = bridge.Capture(self.permit, peer, self.authenticate)
+        database = self.root / "native" / (self.permit.task + "-1") / "One.db"
+        peer.arm.assert_called_once_with(database.parent, capture.session_setup)
+        return capture, peer, database
+
+    def test_live_setup_to_retired_private_database(self) -> None:
+        capture, peer, db = self.armed()
+        capture.session_setup("One")
+        db.write_bytes(b"private record")
+        capture.publish(self.permit)
+        peer.read_build_uuid.assert_called_once_with(db, "One")
+        self.assertTrue(
+            (
+                self.root / "observations" / self.permit.request / "observation.json"
+            ).is_file()
+        )
+        self.accept.assert_not_called()
+        with self.assertRaises(ValueError):
+            capture.publish(self.permit)
+
+    def test_absent_live_callback_refuses_cached_record(self) -> None:
+        capture, peer, db = self.armed()
+        db.write_bytes(b"cached")
+        with self.assertRaisesRegex(ValueError, "missing fresh"):
+            capture.publish(self.permit)
+        peer.read_build_uuid.assert_not_called()
+
+    def test_unmatched_database_identity_blocks_publication(self) -> None:
+        capture, peer, db = self.armed()
+        capture.session_setup("One")
+        db.write_bytes(b"wrong uuid")
+        peer.read_build_uuid.return_value = "other"
+        with self.assertRaisesRegex(ValueError, "identity mismatch"):
+            capture.publish(self.permit)
+        self.assertFalse(any((self.root / "observations").iterdir()))
+
+    def test_revoked_verifier_blocks_publication(self) -> None:
+        capture, _, db = self.armed()
+        capture.session_setup("One")
+        db.write_bytes(b"record")
+        self.authenticate.side_effect = [None, PermissionError("lost peer")]
+        with self.assertRaisesRegex(PermissionError, "lost peer"):
+            capture.publish(self.permit)
+        self.assertFalse(any((self.root / "observations").iterdir()))
+
+    def test_stale_generation_never_queries_verifier(self) -> None:
+        capture, peer, _ = self.armed()
+        with self.assertRaisesRegex(ValueError, "changed capture"):
+            capture.publish(replace(self.permit, generation=2))
+        peer.result.assert_not_called()
+
+    def test_late_private_capture_cannot_publish(self) -> None:
+        capture, _, db = self.armed()
+        capture.session_setup("One")
+        db.write_bytes(b"record")
+        with patch.object(time, "monotonic_ns", return_value=self.permit.deadline_ns):
+            with self.assertRaisesRegex(ValueError, "expired"):
+                capture.publish(self.permit)
+        self.assertFalse(any((self.root / "observations").iterdir()))
+
+    def test_changed_retirement_rejects_native_packet(self) -> None:
+        capture, _, db = self.armed()
+        capture.session_setup("One")
+        db.write_bytes(b"record")
+        with patch.object(service, "retired_execution", return_value=b"other"):
+            with self.assertRaisesRegex(ValueError, "different execution"):
+                capture.publish(self.permit)
+        self.assertFalse(any((self.root / "observations").iterdir()))

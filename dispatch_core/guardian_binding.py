@@ -23,6 +23,7 @@ from verified_tooling.process import guardian_service as service
 
 from . import lease_guard, routing, workloads
 from .fields import fields
+from .guardian_capture import Verifier
 
 TOTAL_NS = 680_000_000_000
 EXECUTION_NS = TOTAL_NS - 30_000_000_000
@@ -285,6 +286,32 @@ def verify_environment(
 
 
 @dataclass(frozen=True)
+class VerifierPeer:
+    """Borrow the separately spawned verifier identity for one admission."""
+
+    verifier: Verifier
+    owner: Launcher
+    uid: int
+
+    def authenticate(self, offer: routing.Offer, control: int, proof: int) -> None:
+        channel = self.verifier.channel
+        if (
+            self.uid <= 0
+            or self.uid in (control, proof)
+            or channel.family != socket.AF_UNIX
+            or channel.type != socket.SOCK_SEQPACKET
+            or (self.owner.task, self.owner.generation, self.owner.worker)
+            != (offer.task, offer.claim_gen, offer.worker)
+        ):
+            raise PermissionError("unbound native verifier")
+        pid, fd = service.peer_fd(channel, self.uid)
+        try:
+            self.owner.check(pid, fd)
+        finally:
+            os.close(fd)
+
+
+@dataclass(frozen=True)
 class Admission:
     """Trusted lease and sealed snapshot inputs, never path or argv from the peer."""
 
@@ -296,6 +323,7 @@ class Admission:
     scratch: Path
     snapshot: str
     started_ns: int
+    verifier: VerifierPeer | None = None
 
     @contextmanager
     def bind(self, conn: socket.socket) -> Generator[Renewal]:

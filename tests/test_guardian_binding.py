@@ -71,6 +71,24 @@ class BindingTests(unittest.TestCase):
             )
         )
 
+    def test_verifier_requires_independent_pinned_identity(self) -> None:
+        peer = bridge.VerifierPeer(Mock(channel=self.server), self.owner, os.getuid())
+        control, proof = os.getuid() + 1, os.getuid() + 2
+        peer.authenticate(self.offer, control, proof)
+        for bad in (
+            replace(peer, uid=0),
+            replace(peer, uid=proof),
+            replace(peer, uid=control),
+            replace(peer, uid=proof + 1),
+            replace(peer, owner=replace(self.owner, ticks=0)),
+        ):
+            with self.assertRaises(PermissionError):
+                bad.authenticate(self.offer, control, proof)
+        with self.assertRaises(PermissionError):
+            peer.authenticate(
+                replace(self.offer, claim_gen=self.offer.claim_gen + 1), control, proof
+            )
+
     def fixture(self, role: str) -> routing.Offer:
         raw = routing.encode(
             dict(

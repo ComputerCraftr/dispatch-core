@@ -227,7 +227,7 @@ def require_scope(request: bytes) -> None:
     _scope(request)
 
 
-def _authority(permit: service.Permit) -> observer.Scope:
+def authority_for(permit: service.Permit) -> observer.Scope:
     if os.geteuid() != 0:
         raise PermissionError("protected observation authority required")
     permit.check(
@@ -268,7 +268,7 @@ def publish_native(
     sessions: Iterator[tuple[bytes, bytes]],
 ) -> None:
     """Trusted host observer only. Never read job paths or accept remote reports."""
-    authority = _authority(permit)
+    authority = authority_for(permit)
     observer.observe(authority, observed)
     document = wire(asdict(observed))
     if len(document) > DOCUMENT_LIMIT:
@@ -293,7 +293,7 @@ def publish_native(
         kernel, afp = pair
         persist(f"{i}.kernel", kernel, row.kernel_capture_sha256)
         persist(f"{i}.afp", afp, row.afp_capture_sha256)
-    if _authority(permit) != authority:
+    if authority_for(permit) != authority:
         raise ValueError("changed native authority")
     service.record(folder / "observation.json", document)
 
@@ -302,7 +302,7 @@ def review(permit: service.Permit, group: int) -> None:
     """Consume independently captured, root-only records for this exact permit."""
     if type(group) is not int or group <= 0:
         raise PermissionError("protected review authority required")
-    authority = _authority(permit)
+    authority = authority_for(permit)
     folder = service.STATE / "observations" / permit.request
     service.trusted(folder)
     raw = _document(folder / "observation.json")

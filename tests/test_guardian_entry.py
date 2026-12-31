@@ -68,17 +68,27 @@ class EntryTests(unittest.TestCase):
         lost = lease_guard.LeaseLost("revoked")
         with (
             socket.socket() as channel,
+            patch.object(
+                entry, "host_policy", return_value=(os.getuid(), 222, 222, 64)
+            ),
+            patch.object(entry, "Capture"),
             patch.object(entry, "run_group", return_value=0),
             patch.object(guardian_review, "review") as review,
         ):
             with self.assertRaises(lease_guard.LeaseLost):
-                entry.supervise_isolated(channel, admission, Mock(side_effect=lost))
+                entry.supervise_isolated(
+                    channel, admission, Mock(side_effect=[Mock(), lost])
+                )
             review.assert_not_called()
 
     def test_nonzero_supervisor_never_signs(self) -> None:
         admission = Mock(started_ns=time.monotonic_ns(), control_uid=os.getuid())
         with (
             socket.socket() as channel,
+            patch.object(
+                entry, "host_policy", return_value=(os.getuid(), 222, 222, 64)
+            ),
+            patch.object(entry, "Capture"),
             patch.object(entry, "run_group", return_value=1),
             patch.object(guardian_review, "review") as review,
         ):
