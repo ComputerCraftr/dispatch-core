@@ -190,6 +190,21 @@ The [consumer](wake.md) must separately acknowledge the exact event.
 
 An operator can provision one private `kinds/<lane>.json` next to
 `headless.json` for a versioned lane already approved in the receiver.
+
+### Arming one follow-up
+
+Use `dispatch --config /absolute/path/headless.json route --kind audit-v1 --after-task "$parent"`
+to stage a locally approved follow-up for an existing task in the same project.
+The command prints `armed` with the successor ID. It does not start the job.
+The wake service must have `continuation_config` pointing at the same headless
+configuration. It rechecks the source and policy before admitting the successor,
+and requires a qualified predecessor with a consumed receipt and no blocker.
+Only one successor is allowed. The same lane cannot rerun the same source,
+and the successor cannot itself have a successor. Admission closes after the
+parent’s configured timeout plus 120 seconds from staging.
+
+### Immediate submission
+
 Run `dispatch --config /absolute/path/headless.json route --kind audit-v1`.
 By default the operator adapter resolves the current revision. Only contracts
 with `source_mode` set to `verified-history` accept an additional

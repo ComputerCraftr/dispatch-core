@@ -93,7 +93,7 @@ def _offer(policy: dict[str, object]) -> routing.Offer:
     )
 
 
-def _continuation(
+def continuation(
     policy: dict[str, object], config: Path
 ) -> tuple[str, str, str] | None:
     task, ticket = policy.get("after_task"), policy.get("after_ticket")
@@ -121,7 +121,7 @@ def continue_ready(config: Path) -> None:
         policy = setup.private_json(path)
         if "after_task" not in policy and "after_ticket" not in policy:
             continue
-        after = _continuation(policy, config)
+        after = continuation(policy, config)
         if after is None:
             raise ValueError("missing continuation")
         offer = _offer(policy)
@@ -182,7 +182,7 @@ def approved(
         template = setup.private_json(config.parent / "kinds" / (offer.lane + ".json"))
         require(sha(routing.encode(template)) == policy["kind_sha256"])
     fingerprint = sha(routing.encode(policy))
-    after = _continuation(policy, config) if receipt is None else None
+    after = continuation(policy, config) if receipt is None else None
     if after is not None:
         with database.transaction(journal) as db:
             require(routing.predecessor_ready(db, after))

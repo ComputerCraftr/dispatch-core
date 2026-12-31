@@ -656,6 +656,7 @@ def main() -> None:
     route_mode.add_argument("--task")
     route_mode.add_argument("--kind")
     route.add_argument("--source-id")
+    route.add_argument("--after-task")
     args = parser.parse_args()
     if args.action == "submit":
         argv = args.argv[1:] if args.argv and args.argv[0] == "--" else args.argv
@@ -685,12 +686,16 @@ def main() -> None:
         producer = importlib.import_module(f"{__package__}.{module}")
         if args.source_id is not None and not args.kind:
             parser.error("--source-id requires --kind")
+        if args.after_task is not None and not args.kind:
+            parser.error("--after-task requires --kind")
         task = (
-            producer.submit(args.config, args.kind, args.source_id)
+            producer.submit(
+                args.config, args.kind, args.source_id, after_task=args.after_task
+            )
             if args.kind
             else producer.submit(args.config, args.task)
         )
-        print(json.dumps({"task": task}))
+        print(json.dumps({"armed" if args.after_task is not None else "task": task}))
     else:
         receiver = importlib.import_module(f"{__package__}.receiver")
         receiver.serve(args.config)

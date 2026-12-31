@@ -2,6 +2,7 @@
 """Check durable two-lane admission, replay and terminal identities."""
 
 import hmac
+import io
 import json
 import os
 import sys
@@ -431,6 +432,60 @@ class Routes(unittest.TestCase):
         offer = routing.parse_offer(self.request(lane))
         self.assertEqual(offer.task, task)
         self.assertEqual(json.loads(offer.parameters)["source"], "1" * 40)
+
+    def test_typed_successor_requires_one_consumed_parent(self) -> None:
+        self.install_kind()
+        lane = self.lanes[0]
+        self.bindings[lane] = self.contract_digest
+        source = self.root / "source"
+        source.write_text("1" * 40)
+        parent = kinds.submit(self.config, lane)
+        raw = self.request(lane)
+        with self.assertRaises(ValueError):
+            kinds.submit(self.config, lane, after_task=parent)
+        source.write_text("2" * 40)
+        args = [
+            "dispatch",
+            "--config",
+            str(self.config),
+            "route",
+            "--kind",
+            lane,
+            "--after-task",
+            parent,
+        ]
+        with (
+            patch.object(sys, "argv", args),
+            patch.object(sys, "stdout", io.StringIO()) as stdout,
+        ):
+            cli.main()
+            child = json.loads(stdout.getvalue())["armed"]
+        with self.assertRaises(ValueError):
+            kinds.submit(self.config, lane, after_task=parent)
+        self.handler(
+            routing.RESULT
+            + routing.encode(
+                dict(offer=json.loads(raw), passed=True, output=b"verified".hex())
+            )
+        )
+        with database.transaction(self.journal) as db:
+            (entry,) = notifications.all_items(db)
+            note = notifications.attempt(db, entry)
+        active = approval.approved(
+            self.config, self.root / (note.event + ".json"), submit=False
+        )
+        approval.advance(self.config, active)
+        approval.continue_ready(self.config)
+        self.assertFalse(self.request(lane))
+        with database.transaction(self.journal) as db:
+            notifications.acknowledge(db, note)
+        approval.continue_ready(self.config)
+        approval.continue_ready(self.config)
+        self.assertEqual(routing.parse_offer(self.request(lane)).task, child)
+        with database.transaction(self.journal) as db:
+            self.assertEqual(
+                db.execute("SELECT successor FROM continuations").fetchall(), [(child,)]
+            )
 
     def test_kind_across_source_changes_with_exact_capacity_and_command(self) -> None:
         kind = self.install_kind()

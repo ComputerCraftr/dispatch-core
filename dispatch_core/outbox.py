@@ -67,7 +67,13 @@ def _paths(root: Path, identity: str) -> tuple[Path, Path]:
     return root / (identity + ".json"), root / (identity + ".ack")
 
 
-def stage(root: Path, identity: str, packet: bytes) -> Path:
+def stage(
+    root: Path,
+    identity: str,
+    packet: bytes,
+    *,
+    before_create: Callable[[], None] | None = None,
+) -> Path:
     if type(packet) is not bytes or not 0 < len(packet) <= LIMIT:
         raise ValueError("invalid packet length")
     path, marker = _paths(root, identity)
@@ -76,6 +82,8 @@ def stage(root: Path, identity: str, packet: bytes) -> Path:
             raise ValueError("already acknowledged")
         existing = _read(path)
         if existing is None:
+            if before_create is not None:
+                before_create()
             _publish(directory, path, packet)
         elif existing != packet:
             raise ValueError("conflicting packet")

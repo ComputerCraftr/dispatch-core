@@ -10,11 +10,52 @@ import time
 from pathlib import Path
 from typing import cast
 
-from . import approval, outbox, routing, setup, workloads
+from . import approval, database, outbox, routing, setup, workloads
 from .fields import arguments, fields, pairs
 
 
-def submit(config: Path, lane: str, source_id: str | None = None) -> str:
+def _arm(config: Path, record: dict[str, object], parent_id: str) -> str:
+    """Stage one local successor. Only the existing wake sweep can admit it."""
+    approval.require(re.fullmatch("[0-9a-f]{64}", parent_id))
+    directory = config.parent / "approved"
+    parent = setup.private_json(directory / (parent_id + ".json"))
+    previous = routing.parameters(routing.encode(parent["parameters"]))
+    params = json.loads(previous)
+    approval.require(parent.get("project") == record["project"])
+    approval.require(
+        parent["lane"] != record["lane"]
+        or params["source"] != cast(dict[str, object], record["parameters"])["source"]
+    )
+    task = str(record["task"])
+    record.update(after_task=parent_id, after_ticket=parent["ticket"])
+    after = approval.continuation(record, config)
+    if after is None:
+        raise ValueError("missing predecessor")
+    journal = Path(str(setup.private_json(config)["root"])) / "dispatch.sqlite"
+    with database.transaction(journal) as db:
+        approval.require(
+            db.execute(
+                "SELECT 1 FROM routes WHERE task=? AND ticket=? AND policy=? AND (outcome IS NULL OR outcome='qualified')",
+                after,
+            ).fetchone()
+        )
+    record["admit_by"] = int(time.time()) + int(params["timeout"]) + 120
+
+    def unclaimed() -> None:
+        for path in directory.glob("*.json"):
+            approval.require(setup.private_json(path).get("after_task") != parent_id)
+
+    outbox.stage(directory, task, routing.encode(record), before_create=unclaimed)
+    return task
+
+
+def submit(
+    config: Path,
+    lane: str,
+    source_id: str | None = None,
+    *,
+    after_task: str | None = None,
+) -> str:
     """Resolve a source through the fixed operator verifier, with history opt-in."""
     routing.lanes([lane])
     template = config.parent / "kinds" / (lane + ".json")
@@ -53,7 +94,7 @@ def submit(config: Path, lane: str, source_id: str | None = None) -> str:
         executable_sha256=digest,
         stdout_sha256=approval.sha(identity),
     )
-    record = dict(
+    record: dict[str, object] = dict(
         schema="dispatch-approval-v1",
         approved=True,
         lane=lane,
@@ -69,6 +110,8 @@ def submit(config: Path, lane: str, source_id: str | None = None) -> str:
     )
     approval.require(setup.private_json(template) == raw)
     approval.require(workloads.resolve(lane, raw, producer=True) == policy)
+    if after_task is not None:
+        return _arm(config, record, after_task)
     packet = routing.encode(record)
     destination = outbox.stage(config.parent / "approved", task, packet)
     return approval.approved(
