@@ -34,7 +34,9 @@ def contract_inputs(value: object) -> dict[str, str]:
             or not isinstance(item, str)
             or not item.isprintable()
             or item.startswith(("-", "/"))
-            or not 1 <= len(item) <= 1024
+            or not 1
+            <= len(item.encode("utf-8"))
+            <= (4096 if name == "selection" else 1024)
         ):
             raise ValueError("invalid contract input")
         result[name] = item

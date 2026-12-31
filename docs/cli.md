@@ -393,3 +393,28 @@ The original tooling pin must precede or equal the source pin, which must
 precede or equal the upper bound on the authenticated main history.
 The receipt binds the new exact count and ID digest. This renewal cannot
 change module names, driver, dependency, budgets or source permissions.
+
+### Private installed-wheel profiles
+
+An operator can enroll a separate `portable-check-v1` profile with
+`driver` set to `installed-wheels` and the source attachment enabled.
+Use a dedicated project cache and an approved linear candidate ref.
+Keep the public revision profile unchanged. The worker can preview the
+signed shell with the existing poller `--preview-profile` command.
+Inspect the anchor, allowed source paths, pin, paired selectors, expected
+IDs, property prefix, extensions, overlay directory, helper digest and
+caps before enrolling. Only the selection input permits up to 4096 UTF-8
+bytes. The registration and transport limits still apply.
+
+The isolated Linux worker requires unprivileged Bubblewrap and a private
+`portable-runtime.json` beside the cache. Set absolute `interpreter`,
+`helper` and `wheelhouse` paths. Provide `interpreter_sha256`,
+`compiler_sha256` and `bwrap_sha256` for the operator Python, system C++
+compiler and Bubblewrap. For `helper_sha256` and `wheelhouse_sha256`,
+hash a compact sorted UTF-8 JSON object mapping each relative POSIX path
+to its SHA-256, including the final newline after the object. Use a
+dedicated helper directory containing only the reviewed adapter files
+and a flat directory of pinned wheel archives. Keep both read-only.
+No wheel is published. The worker must verify both archives and the
+guarded test results before retiring scratch. A successful profile
+preview does not qualify a build or prove host isolation.

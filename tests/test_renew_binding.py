@@ -7,7 +7,7 @@ import json
 import unittest
 from typing import Any
 
-from dispatch_core.workloads import verify_renewal
+from dispatch_core.workloads import contract_inputs, verify_renewal
 
 
 def digest(value: object) -> str:
@@ -84,6 +84,19 @@ class RenewalTests(unittest.TestCase):
                 "implementations": {key: package for key in self.templates},
             }
         )
+
+    def test_bounded_selection_inventory(self) -> None:
+        exact = {"selection": "a" * 4096}
+        self.assertEqual(contract_inputs(exact), exact)
+        for field, text in (
+            ("selection", "a" * 4097),
+            ("selection", "é" * 2049),
+            ("origin", "a" * 1025),
+            ("selection", "-unexpected"),
+            ("selection", "bad\ninput"),
+        ):
+            with self.assertRaises(ValueError):
+                contract_inputs({field: text})
 
     def test_positive_and_explicit_history_rollout(self) -> None:
         result = verify_renewal(self.old, self.policy, self.report, "a" * 64)
