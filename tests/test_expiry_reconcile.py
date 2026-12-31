@@ -107,6 +107,52 @@ class ExpiryTests(unittest.TestCase):
         )
         return struct.pack("!I", len(packet)) + packet + reply
 
+    def check_isolated_refresh(
+        self, worker: Worker, offers: list[routing.Offer]
+    ) -> None:
+        from dispatch_core import cli, setup, workloads
+
+        config = self.root / "renew.json"
+        settings = poller.Settings(
+            self.root / "worker.json", self.root, self.lanes, 2, 1, 5, "a" * 64
+        )
+        setup.publish_file(
+            config, routing.encode({"renew_lanes": list(self.lanes)}), 0o600
+        )
+        lane = self.lanes[2]
+        contract = {"lane": lane, "revision": 2}
+        path = self.root / "live.json"
+        setup.publish_file(path, routing.encode(contract), 0o600)
+        binding = workloads.fingerprint(contract)
+        targets = {lane: dict(contract=str(path), contract_sha256=binding)}
+        setup.publish_file(
+            settings.worker_config,
+            routing.encode(dict(root=str(worker.root), targets=targets)),
+            0o600,
+        )
+        bindings = {self.lanes[0]: "a" * 64, self.lanes[1]: self.binding, lane: binding}
+        with (
+            patch.object(
+                poller, "require_drained_lane", wraps=poller.require_drained_lane
+            ) as drain,
+            patch("dispatch_core.renewal.renew") as renew,
+            patch("dispatch_core.cli.target_binding", return_value=binding),
+            patch("dispatch_core.cli.configured_worker", return_value=worker),
+        ):
+            before = cli.routed_capacity(config)
+            poller.refresh_drained_lanes(config, settings, bindings, 0, True, offers)
+            renew.assert_not_called()
+            deadline = poller.refresh_drained_lanes(
+                config, settings, bindings, 0, False, offers
+            )
+            poller.refresh_drained_lanes(
+                config, settings, bindings, deadline, False, offers
+            )
+            drain.assert_called_once_with(settings.worker_config, lane)
+            renew.assert_called_once_with(config, lane, refresh=True)
+            self.assertEqual(cli.routed_capacity(config), before)
+            self.assertEqual(poller.pending(self.root / "poller.sqlite"), offers)
+
     def test_stopped_installer_quarantines_dead_legacy_owner_without_tree_proof(
         self,
     ) -> None:
@@ -228,6 +274,7 @@ print(c.task,flush=True)
                 ).fetchone()
             self.assertEqual(after, before)
             self.assertEqual(phase, ("quarantined",))
+            self.check_isolated_refresh(worker, offers)
             self.assertEqual(worker.result(dead.task), ("running", None))
             self.assertEqual(retired.read_bytes(), saved)
             self.assertFalse((records / (claim.nonce + ".tree")).exists())

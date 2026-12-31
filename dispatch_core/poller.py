@@ -669,23 +669,32 @@ def _exchange_status(config: Path, journal: Path, bindings: dict[str, str]) -> N
     control.observe(journal, bindings)
 
 
-def _refresh_idle(
+def refresh_drained_lanes(
     config: Path,
     settings: Settings,
     bindings: dict[str, str],
     deadline: float,
-    busy: bool,
+    children_active: bool,
+    offers: list[routing.Offer],
 ) -> float:
     """A review hint never grants a new capability or starts a job."""
     from . import renewal
 
-    if busy or time.monotonic() < deadline:
+    if children_active or time.monotonic() < deadline:
         return deadline
     enabled = setup.private_json(config).get("renew_lanes")
     if not enabled:
         return time.monotonic() + 60
+    # Pending offers survive quarantine indefinitely. Fence their lane and any
+    # alias of their binding without changing ownership or the capacity ledger.
+    held_lanes = {offer.lane for offer in offers}
+    held_bindings = {offer.binding for offer in offers}
     for lane in routing.lanes(enabled):
-        if lane not in bindings:
+        if (
+            lane not in bindings
+            or lane in held_lanes
+            or bindings[lane] in held_bindings
+        ):
             continue
         try:
             require_drained_lane(settings.worker_config, lane)
@@ -724,8 +733,8 @@ def _loop(config: Path, settings: Settings) -> None:
                     thread.join()
                     del children[task]
             offers = pending(journal)
-            review_at = _refresh_idle(
-                config, settings, bindings, review_at, any((offers, children))
+            review_at = refresh_drained_lanes(
+                config, settings, bindings, review_at, bool(children), offers
             )
             worker = cli.start_worker(settings.worker_config)
             run_offers(
