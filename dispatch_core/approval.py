@@ -8,6 +8,7 @@ import base64
 import binascii
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -108,54 +109,62 @@ def continuation(
         and parent.get("approved") is True
     )
     require(parent.get("task") == task and parent.get("ticket") == ticket)
-    require("after_task" not in parent and "after_ticket" not in parent)
     return str(task), str(ticket), sha(routing.encode(parent))
 
 
 def continue_ready(config: Path) -> None:
-    """Queue an explicitly approved successor only after durable consumption."""
+    """Queue explicitly staged ready items and consumed-parent successors."""
     cfg = setup.private_json(config)
     journal = Path(str(cfg["root"])) / "dispatch.sqlite"
     require(journal.resolve() == journal)
     for path in sorted((config.parent / "approved").glob("*.json")):
-        policy = setup.private_json(path)
-        if "after_task" not in policy and "after_ticket" not in policy:
-            continue
-        after = continuation(policy, config)
-        if after is None:
-            raise ValueError("missing continuation")
-        offer = _offer(policy)
-        require(path == config.parent / "approved" / (offer.task + ".json"))
-        with database.transaction(journal) as db:
-            if not routing.predecessor_ready(db, after):
+        try:
+            policy = setup.private_json(path)
+            successor = "after_task" in policy or "after_ticket" in policy
+            ready = (
+                policy.get("ready_only") is True and policy.get("auto_submit") is True
+            )
+            if not successor and not ready:
                 continue
-            row = db.execute(
-                "SELECT task,ticket,lane,offer,policy FROM routes WHERE task=?",
-                (offer.task,),
-            ).fetchone()
-            if row is not None:
-                require(
-                    row
-                    == (
-                        offer.task,
-                        offer.ticket,
-                        offer.lane,
-                        routing.encode_offer(offer),
-                        sha(routing.encode(policy)),
+            require(not (successor and ready))
+            after = continuation(policy, config) if successor else None
+            offer = _offer(policy)
+            require(path == config.parent / "approved" / (offer.task + ".json"))
+            with database.transaction(journal) as db:
+                if after is not None and not routing.predecessor_ready(db, after):
+                    continue
+                row = db.execute(
+                    "SELECT task,ticket,lane,offer,policy FROM routes WHERE task=?",
+                    (offer.task,),
+                ).fetchone()
+                if row is not None:
+                    require(
+                        row
+                        == (
+                            offer.task,
+                            offer.ticket,
+                            offer.lane,
+                            routing.encode_offer(offer),
+                            sha(routing.encode(policy)),
+                        )
                     )
-                )
-                require(
-                    db.execute(
-                        "SELECT successor FROM continuations WHERE predecessor=? AND ticket=?",
-                        after[:2],
-                    ).fetchone()
-                    == (offer.task,)
-                )
+                    if after is not None:
+                        require(
+                            db.execute(
+                                "SELECT successor FROM continuations WHERE predecessor=? AND ticket=?",
+                                after[:2],
+                            ).fetchone()
+                            == (offer.task,)
+                        )
+                    continue
+            limit = policy["admit_by"]
+            if type(limit) is not int or time.time() >= limit:
                 continue
-        limit = policy["admit_by"]
-        if type(limit) is int and time.time() >= limit:
-            continue
-        approved(config, path, submit=True, expected_policy=sha(routing.encode(policy)))
+            approved(
+                config, path, submit=True, expected_policy=sha(routing.encode(policy))
+            )
+        except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+            logging.warning("invalid or unavailable staged approval: %s", path.name)
 
 
 def approved(
@@ -326,7 +335,15 @@ def main() -> None:
             if policy.get("auto_submit") is True and time.time() < int(
                 str(policy["admit_by"])
             ):
-                print(approved(config, path, submit=True).task, flush=True)
+                expected = (
+                    sha(routing.encode(policy))
+                    if policy.get("ready_only") is True
+                    else None
+                )
+                print(
+                    approved(config, path, submit=True, expected_policy=expected).task,
+                    flush=True,
+                )
         except (KeyError, OSError, ValueError, TypeError, RuntimeError):
             failures.append(path.name)
     if failures:

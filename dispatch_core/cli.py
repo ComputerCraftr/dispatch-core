@@ -644,14 +644,28 @@ def _route(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         parser.error("--source-id requires --kind")
     if args.after_task is not None and not args.kind:
         parser.error("--after-task requires --kind")
+    if args.ready_only and not args.kind:
+        parser.error("--ready-only requires --kind")
     task = (
         producer.submit(
-            args.config, args.kind, args.source_id, after_task=args.after_task
+            args.config,
+            args.kind,
+            args.source_id,
+            after_task=args.after_task,
+            ready_only=args.ready_only,
         )
         if args.kind
         else producer.submit(args.config, args.task)
     )
-    print(json.dumps({"armed" if args.after_task is not None else "task": task}))
+    print(
+        json.dumps(
+            {
+                "armed"
+                if args.after_task is not None or args.ready_only
+                else "task": task
+            }
+        )
+    )
 
 
 def main() -> None:
@@ -673,7 +687,9 @@ def main() -> None:
     route_mode.add_argument("--task")
     route_mode.add_argument("--kind")
     route.add_argument("--source-id")
-    route.add_argument("--after-task")
+    timing = route.add_mutually_exclusive_group()
+    timing.add_argument("--after-task")
+    timing.add_argument("--ready-only", action="store_true")
     args = parser.parse_args()
     if args.action == "submit":
         argv = args.argv[1:] if args.argv and args.argv[0] == "--" else args.argv

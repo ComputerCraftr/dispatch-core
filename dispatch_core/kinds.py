@@ -55,8 +55,11 @@ def submit(
     source_id: str | None = None,
     *,
     after_task: str | None = None,
+    ready_only: bool = False,
 ) -> str:
     """Resolve a source through the fixed operator verifier, with history opt-in."""
+    if type(ready_only) is not bool or (ready_only and after_task is not None):
+        raise ValueError("ready-only and successor are mutually exclusive")
     routing.lanes([lane])
     template = config.parent / "kinds" / (lane + ".json")
     raw = setup.private_json(template)
@@ -112,6 +115,10 @@ def submit(
     approval.require(workloads.resolve(lane, raw, producer=True) == policy)
     if after_task is not None:
         return _arm(config, record, after_task)
+    if ready_only:
+        record.update(auto_submit=True, ready_only=True)
+        outbox.stage(config.parent / "approved", task, routing.encode(record))
+        return task
     packet = routing.encode(record)
     destination = outbox.stage(config.parent / "approved", task, packet)
     return approval.approved(

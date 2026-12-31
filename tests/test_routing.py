@@ -487,6 +487,62 @@ class Routes(unittest.TestCase):
                 db.execute("SELECT successor FROM continuations").fetchall(), [(child,)]
             )
 
+    def test_explicit_ready_item_is_swept_once_without_legacy_conversion(self) -> None:
+        self.install_kind()
+        lane = self.lanes[0]
+        self.bindings[lane] = self.contract_digest
+        source = self.root / "source"
+        source.write_text("1" * 40)
+        expired = kinds.submit(self.config, lane, ready_only=True)
+        old_path = self.root / "approved" / (expired + ".json")
+        setup.publish_file(
+            old_path,
+            routing.encode(setup.private_json(old_path) | {"admit_by": 1}),
+            0o600,
+        )
+        source.write_text("2" * 40)
+        task = kinds.submit(self.config, lane, ready_only=True)
+        source.write_text("3" * 40)
+        legacy = kinds.submit(self.config, lane, ready_only=True)
+        legacy_path = self.root / "approved" / (legacy + ".json")
+        legacy_policy = setup.private_json(legacy_path)
+        del legacy_policy["ready_only"]
+        setup.publish_file(legacy_path, routing.encode(legacy_policy), 0o600)
+        with self.assertRaises(ValueError):
+            kinds.submit(self.config, lane, after_task=task, ready_only=True)
+        self.assertFalse(self.request(lane))
+        approval.continue_ready(self.config)
+        approval.continue_ready(self.config)
+        self.assertEqual(routing.parse_offer(self.request(lane)).task, task)
+        with database.transaction(self.journal) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT COUNT(*) FROM routes WHERE task=?", (task,)
+                ).fetchone(),
+                (1,),
+            )
+            self.assertIsNone(
+                db.execute("SELECT 1 FROM routes WHERE task=?", (expired,)).fetchone()
+            )
+            self.assertIsNone(
+                db.execute("SELECT 1 FROM routes WHERE task=?", (legacy,)).fetchone()
+            )
+
+    def test_cli_ready_only_excludes_successor_and_requires_kind(self) -> None:
+        for arguments in (
+            ["--task", "a" * 64, "--ready-only"],
+            ["--kind", self.lanes[0], "--ready-only", "--after-task", "a" * 64],
+        ):
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    ["dispatch", "--config", str(self.config), "route", *arguments],
+                ),
+                self.assertRaises(SystemExit),
+            ):
+                cli.main()
+
     def test_kind_across_source_changes_with_exact_capacity_and_command(self) -> None:
         kind = self.install_kind()
         lane = self.lanes[0]

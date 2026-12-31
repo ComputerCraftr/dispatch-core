@@ -176,6 +176,61 @@ class ContinuationTests(unittest.TestCase):
                 [(self.first["task"], self.first["ticket"], self.second["task"])],
             )
 
+    def test_approved_chain_requires_each_consumed_success(self) -> None:
+        third = self.policy(after=self.second)
+        self.finish_first(True)
+        self.assertEqual(self.consume_with_local_consumer(), "consumed")
+        self.assertTrue(self.queued())
+        with database.transaction(self.journal) as db:
+            self.assertIsNone(
+                db.execute(
+                    "SELECT 1 FROM routes WHERE task=?", (third["task"],)
+                ).fetchone()
+            )
+        self.finish_first(True)
+        with database.transaction(self.journal) as db:
+            self.assertIsNone(
+                db.execute(
+                    "SELECT 1 FROM routes WHERE task=?", (third["task"],)
+                ).fetchone()
+            )
+        self.assertEqual(self.consume_with_local_consumer(), "consumed")
+        self.assertEqual(wake.consume_once(self.wake), "idle")
+        with database.transaction(self.journal) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT COUNT(*) FROM routes WHERE task=?", (third["task"],)
+                ).fetchone(),
+                (1,),
+            )
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM continuations").fetchone(), (2,)
+            )
+
+    def test_failed_chained_predecessor_blocks_successor(self) -> None:
+        third = self.policy(after=self.second)
+        self.finish_first(True)
+        self.assertEqual(self.consume_with_local_consumer(), "consumed")
+        self.finish_first(False)
+        self.assertEqual(self.consume_with_local_consumer(), "consumed")
+        with database.transaction(self.journal) as db:
+            self.assertIsNone(
+                db.execute(
+                    "SELECT 1 FROM routes WHERE task=?", (third["task"],)
+                ).fetchone()
+            )
+
+    def consume_with_local_consumer(self) -> str:
+        def accept(_argv: object, event: str, _timeout: object) -> tuple[int, bytes]:
+            item = approval.approved(
+                self.config, self.root / "approved" / (event + ".json"), submit=False
+            )
+            approval.advance(self.config, item)
+            return 0, (event + "\n").encode()
+
+        with patch("dispatch_core.wake._execute", side_effect=accept):
+            return wake.consume_once(self.wake)
+
     def test_predecessor_cannot_gain_a_second_successor(self) -> None:
         self.finish_first(True)
         self.assertEqual(wake.consume_once(self.wake), "consumed")
