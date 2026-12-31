@@ -234,18 +234,20 @@ def _allowed(config: Path, journal: Path) -> tuple[str, ...]:
     raise ValueError("missing route rule")
 
 
-def _failure_record(db: sqlite3.Connection, item: Approval) -> tuple[str, str]:
+def _failure_record(
+    db: sqlite3.Connection, item: notifications.Notification
+) -> tuple[str, ...]:
     row = db.execute(
         "SELECT payload FROM receipts WHERE task=? AND generation=? AND digest=? AND gate='result'",
-        (item.task, item.ticket, item.expected),
+        (item.task, item.generation, item.evidence),
     ).fetchone()
-    require(row and isinstance(row[0], bytes) and sha(row[0]) == item.expected)
+    require(row and isinstance(row[0], bytes) and sha(row[0]) == item.evidence)
     terminal = fields(
         json.loads(row[0], object_pairs_hook=pairs), {"offer", "passed", "output"}
     )
     require(terminal["passed"] is False and isinstance(terminal["output"], str))
     task, ticket = routing.terminal_reference(terminal["offer"])
-    require(task == item.task and ticket == item.ticket)
+    require(task == item.task and ticket == item.generation)
     try:
         payload = bytes.fromhex(terminal["output"])
         failure = fields(
@@ -263,27 +265,59 @@ def _failure_record(db: sqlite3.Connection, item: Approval) -> tuple[str, str]:
         base64.b64decode(encoded, validate=True)
     except (ValueError, UnicodeError, binascii.Error) as error:
         raise ValueError("invalid failure receipt") from error
-    return category, sha(payload)
+    return (
+        item.event,
+        item.task,
+        item.generation,
+        item.evidence,
+        category,
+        sha(payload),
+    )
 
 
-def _record_blocker(db: sqlite3.Connection, item: Approval) -> None:
-    category, failure_digest = _failure_record(db, item)
+def _blockers(
+    db: sqlite3.Connection, item: notifications.Notification
+) -> list[tuple[str, ...]]:
+    rows: list[tuple[str, ...]] = db.execute(
+        """SELECT event,task,ticket,receipt,category,failure_sha256 FROM blockers
+        WHERE event=? OR (task=? AND ticket=?)""",
+        (item.event, item.task, item.generation),
+    ).fetchall()
+    return rows
+
+
+def advanced(db: sqlite3.Connection, notice: notifications.Notification) -> bool:
+    """Require a committed routed outcome in the acknowledgement transaction."""
+    row = db.execute(
+        """SELECT w.phase, r.outcome, p.payload FROM work w
+        JOIN routes r ON r.task=w.id AND r.ticket=w.generation
+        JOIN receipts p ON p.task=w.id AND p.generation=w.generation
+            AND p.digest=w.evidence AND p.gate='result'
+        WHERE w.id=? AND w.generation=? AND w.evidence=?""",
+        (notice.task, notice.generation, notice.evidence),
+    ).fetchone()
+    if row is None or row[0] != row[1] or row[0] not in ("qualified", "failed"):
+        return False
+    if not isinstance(row[2], bytes) or sha(row[2]) != notice.evidence:
+        return False
+    has_blockers = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='blockers'"
+    ).fetchone()
+    if not has_blockers:
+        return row[0] == "qualified"
+    records = _blockers(db, notice)
+    if row[0] == "qualified":
+        return not records
+    return records == [_failure_record(db, notice)]
+
+
+def _record_blocker(db: sqlite3.Connection, item: notifications.Notification) -> None:
+    expected = _failure_record(db, item)
     db.execute("""CREATE TABLE IF NOT EXISTS blockers (
         event TEXT PRIMARY KEY, task TEXT NOT NULL, ticket TEXT NOT NULL,
         receipt TEXT NOT NULL, category TEXT NOT NULL, failure_sha256 TEXT NOT NULL,
         UNIQUE(task, ticket))""")
-    expected = (
-        item.event,
-        item.task,
-        item.ticket,
-        item.expected,
-        category,
-        failure_digest,
-    )
-    row = db.execute(
-        "SELECT event,task,ticket,receipt,category,failure_sha256 FROM blockers WHERE event=? OR (task=? AND ticket=?)",
-        (item.event, item.task, item.ticket),
-    ).fetchall()
+    row = _blockers(db, item)
     if not row:
         db.execute("INSERT INTO blockers VALUES (?,?,?,?,?,?)", expected)
     else:
@@ -300,7 +334,7 @@ def advance(config: Path, item: Approval) -> None:
     with database.transaction(item.journal) as db:
         require(notifications.current(db, notified) == notified)
         if not item.passed:
-            _record_blocker(db, item)
+            _record_blocker(db, notified)
         result = "qualified" if item.passed else "failed"
         changed = db.execute(
             """UPDATE routes SET outcome=? WHERE task=? AND ticket=?

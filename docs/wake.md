@@ -83,8 +83,22 @@ Late results and heartbeats are rejected. Expiry does not prove retirement
 or authorize a replacement execution. The owner records the exact failure
 category, task, event and evidence digest in the blocker ledger before ACK.
 
-## One preapproved continuation
+## Independent work and approved chains
 
-The macOS installer sets `continuation_config` to the private headless configuration for the same journal. For a custom wake policy, supply that same absolute path. Each successor requires explicit owner approval. In the successor's owner-private approval set `auto_submit` to `false` and provide `after_task` and `after_ticket`, the first task's exact 64-character identities. Both approvals may exist before the first task runs. The first approval must not itself be a continuation.
+Use [the route command](cli.md#staging-independent-work) with `--ready-only`
+to stage a verified source for the next idle sweep. This needs no predecessor.
+Use `--after-task` when a job depends on an earlier successful check in the
+same project. Each edge needs explicit approval. Each task may have at most
+one successor and may itself be a successor.
 
-The wake service checks these approvals after consuming an event and again whenever it is idle, including after restart. The successor is queued only if the predecessor's exact receipt is qualified, its route outcome is qualified, its notification is consumed, and no blocker exists. Its approval and source checks are verified. The final predecessor recheck, single-successor binding and queue insertion occur in one journal transaction. Repeated checks do not enqueue another copy. A failed or expired predecessor, ambiguous notification, changed approval, expired successor or conflicting binding does not queue the successor. Keep `auto_submit` false on the successor because ordinary automatic approval does not express a dependency.
+With `continuation_config` enabled, the wake service checks the routed outcome
+and receipt digest in the acknowledgement transaction. A failure also needs
+the matching blocker. Echoing the event without committing that action leaves
+the attempt held. Independent ready work remains eligible on the next sweep.
+
+The service checks for work after consumption and on idle sweeps, including
+after restart. It verifies the approval and source before admission. A
+successor needs a qualified, consumed predecessor and no blocker. The final
+predecessor check, successor binding and queue insertion share one transaction.
+A restart cannot admit a second copy. The service never infers permission to
+run a new revision from a checkout change, an availability notice or a receipt.

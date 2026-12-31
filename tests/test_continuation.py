@@ -158,6 +158,58 @@ class ContinuationTests(unittest.TestCase):
                 is not None
             )
 
+    def test_echo_without_advance_is_held_and_independent_work_runs(self) -> None:
+        self.finish_first(True)
+        with database.transaction(self.journal) as db:
+            (note,) = notifications.all_items(db)
+        with patch(
+            "dispatch_core.wake._execute",
+            return_value=(0, (note.event + "\n").encode()),
+        ):
+            self.assertEqual(wake.consume_once(self.wake), "ambiguous")
+        self.assertFalse(self.queued())
+        ready = self.policy()
+        ready.update(auto_submit=True, ready_only=True)
+        setup.publish_file(
+            self.root / "approved" / (str(ready["task"]) + ".json"),
+            routing.encode(ready),
+            0o600,
+        )
+        self.assertEqual(wake.consume_once(self.wake), "idle")
+        self.finish_first(True)
+        self.assertEqual(wake.consume_once(self.wake), "consumed")
+        self.assertEqual(wake.consume_once(self.wake), "idle")
+        self.assertFalse(self.queued())
+        with database.transaction(self.journal) as db:
+            self.assertEqual(
+                dict(db.execute("SELECT task,state FROM notifications")),
+                {note.task: "attempted", ready["task"]: "consumed"},
+            )
+            self.assertEqual(
+                dict(db.execute("SELECT task,outcome FROM routes")),
+                {note.task: None, ready["task"]: "qualified"},
+            )
+
+    def test_failure_without_exact_blocker_is_held(self) -> None:
+        self.finish_first(False)
+
+        def incomplete(
+            _argv: object, event: str, _timeout: object
+        ) -> tuple[int, bytes]:
+            item = approval.approved(
+                self.config, self.root / "approved" / (event + ".json"), submit=False
+            )
+            approval.advance(self.config, item)
+            with database.transaction(self.journal) as db:
+                db.execute("UPDATE blockers SET receipt=?", ("0" * 64,))
+            return 0, (event + "\n").encode()
+
+        with patch("dispatch_core.wake._execute", side_effect=incomplete):
+            self.assertEqual(wake.consume_once(self.wake), "ambiguous")
+        self.assertFalse(self.queued())
+        with database.transaction(self.journal) as db:
+            self.assertEqual(notifications.all_items(db)[0].state, "attempted")
+
     def test_gates_acknowledgement_then_queues_once(self) -> None:
         self.assertEqual(wake.consume_once(self.wake), "idle")
         self.assertFalse(self.queued())

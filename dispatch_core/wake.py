@@ -194,6 +194,11 @@ def consume_once(config_path: Path) -> str:
         return "ambiguous"
     with database.transaction(root / "dispatch.sqlite") as db:
         if code == 0 and ack == item.event.encode("ascii") + b"\n":
+            if "continuation_config" in policy:
+                from . import approval
+
+                if not approval.advanced(db, item):
+                    return "ambiguous"
             notifications.acknowledge(db, item)
             result = "consumed"
         elif code == 75:
