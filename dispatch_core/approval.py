@@ -117,6 +117,8 @@ def continue_ready(config: Path) -> None:
     cfg = setup.private_json(config)
     journal = Path(str(cfg["root"])) / "dispatch.sqlite"
     require(journal.resolve() == journal)
+    with database.transaction(journal) as db:
+        routing.ensure_schema(db)
     for path in sorted((config.parent / "approved").glob("*.json")):
         try:
             policy = setup.private_json(path)
@@ -156,6 +158,10 @@ def continue_ready(config: Path) -> None:
                             ).fetchone()
                             == (offer.task,)
                         )
+                    continue
+                if "registered_peer" in policy and not routing.registered(
+                    db, offer, policy["registered_peer"]
+                ):
                     continue
             limit = policy["admit_by"]
             if type(limit) is not int or time.time() >= limit:
@@ -200,7 +206,13 @@ def approved(
         limit = policy["admit_by"]
         require(type(limit) is int and time.time() < limit)
         require(offer.lane in _allowed(config, journal))
-        routing.queue(journal, offer, fingerprint, after=after)
+        routing.queue(
+            journal,
+            offer,
+            fingerprint,
+            after=after,
+            registered_peer=policy.get("registered_peer"),
+        )
         outcome = True
     else:
         _, result, passed, commitment = receipt

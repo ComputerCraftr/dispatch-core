@@ -181,6 +181,48 @@ def _materialize(
     return fresh
 
 
+def staged_producer(
+    config: Path, lane: str, current: dict[str, object]
+) -> tuple[dict[str, Any], str]:
+    """Preview one pinned broker upgrade without recording or activating a peer."""
+    receive = setup.private_json(config.parent / "receive.json")
+    entries = receive.get("renewals")
+    if not isinstance(entries, list):
+        raise ValueError("no local renewal")
+    (entry,) = (
+        item for item in cast(list[dict[str, Any]], entries) if item["lane"] == lane
+    )
+    trusted = setup.private_json(Path(entry["authority"]))
+    rules = workloads.renewal_fields(cast(dict[str, Any], trusted["policy"]))
+    active = config.parent / "kinds" / (lane + ".json")
+    if (
+        trusted["active"] != str(active)
+        or rules["peer"] != receive["peer_pin"]
+        or "previous_release" not in rules
+        or rules["release"] != workloads.installed_digest("dispatch_core")
+        or rules["package"] != rules["previous_package"]
+        or rules["release"] == rules["previous_release"]
+    ):
+        raise ValueError("unapproved pending renewal")
+    prior = setup.private_json(Path(str(trusted["producer"])))
+    old = workloads.renewal_contract(
+        setup.private_json(Path(str(trusted["previous"]))), executor=True
+    )
+    expected = workloads.release_contract(old, rules)
+    if (
+        old["lane"] != lane
+        or prior["contract_sha256"] != workloads.fingerprint(old)
+        or workloads.fingerprint(dict(rules["contract"], executor=old["executor"]))
+        != workloads.fingerprint(expected)
+    ):
+        raise ValueError("wrong pending workload")
+    workloads.portable_scope(old, expected, project=Path(str(prior["project"])))
+    fresh = _materialize(prior, expected, producer=True)
+    if current != prior and current != fresh:
+        raise ValueError("producer changed before staging")
+    return fresh, str(rules["peer"])
+
+
 def _record(
     journal: Path,
     peer: str,

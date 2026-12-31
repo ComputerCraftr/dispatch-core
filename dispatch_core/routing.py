@@ -190,7 +190,7 @@ def terminal_reference(value: object) -> tuple[str, str]:
     return data["task"], data["ticket"]
 
 
-def _schema(db: sqlite3.Connection) -> None:
+def ensure_schema(db: sqlite3.Connection) -> None:
     db.execute(
         "CREATE TABLE IF NOT EXISTS work (id TEXT PRIMARY KEY, phase TEXT NOT NULL, generation TEXT, evidence TEXT)"
     )
@@ -207,7 +207,7 @@ def _schema(db: sqlite3.Connection) -> None:
 def expire(journal: Path) -> int:
     """Fail expired generations atomically. Never infer process retirement or retry."""
     with database.transaction(journal) as db:
-        _schema(db)
+        ensure_schema(db)
         rows = db.execute(
             """SELECT r.offer,r.worker,r.claim_gen FROM routes r
              JOIN work w ON r.task=w.id AND r.ticket=w.generation
@@ -349,17 +349,34 @@ def _bind_continuation(
         raise ValueError("predecessor already has a successor")
 
 
+def registered(db: sqlite3.Connection, offer: Offer, peer: object) -> bool:
+    if not isinstance(peer, str) or not re.fullmatch("[0-9a-f]{64}", peer):
+        raise ValueError("invalid registration peer")
+    return bool(
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='registrations'"
+        ).fetchone()
+        and db.execute(
+            "SELECT 1 FROM registrations WHERE peer=? AND lane=? AND binding=?",
+            (peer, offer.lane, offer.binding),
+        ).fetchone()
+    )
+
+
 def queue(
     journal: Path,
     offer: Offer,
     policy: str,
     *,
     after: tuple[str, str, str] | None = None,
+    registered_peer: object = None,
 ) -> None:
     if offer.claim_gen:
         raise ValueError("cannot submit a claimed job")
     with database.transaction(journal) as db:
-        _schema(db)
+        ensure_schema(db)
+        if registered_peer is not None and not registered(db, offer, registered_peer):
+            raise ValueError("registration not active")
         if after is not None:
             _bind_continuation(db, offer, after)
         row = (offer.task, offer.ticket, offer.lane, encode_offer(offer), policy)
@@ -445,7 +462,7 @@ def demand(packet: bytes, allowed: tuple[str, ...], peer: str) -> Demand:
 def _select(journal: Path, request: Demand) -> bytes:
     expire(journal)
     with database.transaction(journal) as db:
-        _schema(db)
+        ensure_schema(db)
         for raw, phase, owner, generation in db.execute(
             """SELECT offer,phase,worker,claim_gen FROM routes JOIN work ON task=id AND generation=ticket
               WHERE phase IN ('waiting','awaiting_remote') ORDER BY routes.rowid"""
@@ -524,7 +541,7 @@ def _finish(journal: Path, allowed: tuple[str, ...], body: bytes, peer: str) -> 
         offer = replace(parse_offer(row[0]), worker=peer, claim_gen=row[4])
         if offer.lane not in allowed or terminal_offer(offer) != reference:
             raise ValueError("unregistered or stale claim")
-        _schema(db)
+        ensure_schema(db)
         lease = db.execute(
             "SELECT deadline,expired FROM route_leases WHERE task=?", (task,)
         ).fetchone()
@@ -556,7 +573,7 @@ def _lease_status(
         raise ValueError("invalid lease query")
     expire(journal)
     with database.transaction(journal) as db:
-        _schema(db)
+        ensure_schema(db)
         row = db.execute(
             """SELECT r.offer,w.phase,w.evidence,l.expired,l.deadline,x.digest,x.payload
                FROM routes r JOIN work w ON w.id=r.task AND w.generation=r.ticket

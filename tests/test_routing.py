@@ -433,6 +433,83 @@ class Routes(unittest.TestCase):
         self.assertEqual(offer.task, task)
         self.assertEqual(json.loads(offer.parameters)["source"], "1" * 40)
 
+    def test_armed_renewal_waits_for_exact_registered_producer(self) -> None:
+        path = self.install_kind()
+        lane = self.lanes[0]
+        local = setup.private_json(path)
+        previous = Path(str(local["contract"]))
+        old = setup.private_json(previous)
+        new = old | {"revision": 2}
+        binding = workloads.fingerprint(new)
+        next_path = previous.with_name(binding + ".json")
+        authority = self.root / "pending.json"
+        rule = dict(
+            peer=self.peer,
+            previous_release="3" * 64,
+            release="4" * 64,
+            previous_package="5" * 64,
+            package="5" * 64,
+            templates=self.executor,
+            contract={key: value for key, value in new.items() if key != "executor"},
+        )
+        trusted = dict(
+            active=str(path), previous=str(previous), producer=str(path), policy=rule
+        )
+        setup.publish_file(authority, routing.encode(trusted), 0o600)
+        receive = self.root / "receive.json"
+        cfg = setup.private_json(receive)
+        cfg.update(
+            peer_pin=self.peer, renewals=[dict(lane=lane, authority=str(authority))]
+        )
+        setup.publish_file(receive, routing.encode(cfg), 0o600)
+        (self.root / "source").write_text("2" * 40)
+        args = [
+            "dispatch",
+            "--config",
+            str(self.config),
+            "route",
+            "--kind",
+            lane,
+            "--ready-only",
+            "--on-renewal",
+        ]
+        with (
+            patch.object(sys, "argv", args),
+            patch.object(sys, "executable", local["runtime"]),
+            patch.object(workloads, "installed_digest", return_value=rule["release"]),
+            patch.object(sys, "stdout", io.StringIO()) as output,
+        ):
+            cli.main()
+        task = json.loads(output.getvalue())["armed"]
+        self.assertEqual(setup.private_json(path), local)
+        self.assertEqual(setup.private_json(next_path), new)
+        self.bindings[lane] = binding
+        approval.continue_ready(self.config)
+        self.assertFalse(self.request(lane))
+        fresh = local | dict(contract=str(next_path), contract_sha256=binding)
+        setup.publish_file(path, routing.encode(fresh), 0o600)
+        with database.transaction(self.journal) as db:
+            db.execute("CREATE TABLE registrations(peer TEXT, lane TEXT, binding TEXT)")
+            db.executemany(
+                "INSERT INTO registrations VALUES(?,?,?)",
+                [(self.peer, lane, self.contract_digest), ("a" * 64, lane, binding)],
+            )
+        approval.continue_ready(self.config)
+        self.assertFalse(self.request(lane))
+        with database.transaction(self.journal) as db:
+            db.execute(
+                "INSERT INTO registrations VALUES(?,?,?)", (self.peer, lane, binding)
+            )
+        approval.continue_ready(self.config)
+        approval.continue_ready(self.config)
+        offer = self.request(lane)
+        self.assertEqual(routing.parse_offer(offer).task, task)
+        self.assertEqual(self.request(lane), offer)
+        with database.transaction(self.journal) as db:
+            self.assertEqual(
+                db.execute("SELECT task,claim_gen FROM routes").fetchall(), [(task, 1)]
+            )
+
     def test_typed_successor_requires_one_consumed_parent(self) -> None:
         self.install_kind()
         lane = self.lanes[0]

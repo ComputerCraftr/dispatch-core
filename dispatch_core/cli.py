@@ -638,6 +638,8 @@ def serve_worker(config_path: Path, *, idle_seconds: float = 0.25) -> None:
 
 
 def _route(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.on_renewal and not (args.ready_only or args.after_task):
+        parser.error("--on-renewal requires --ready-only or --after-task")
     module = "kinds" if args.kind else "approval"
     producer = importlib.import_module(f"{__package__}.{module}")
     if args.source_id is not None and not args.kind:
@@ -653,6 +655,7 @@ def _route(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             args.source_id,
             after_task=args.after_task,
             ready_only=args.ready_only,
+            on_renewal=args.on_renewal,
         )
         if args.kind
         else producer.submit(args.config, args.task)
@@ -687,6 +690,7 @@ def main() -> None:
     route_mode.add_argument("--task")
     route_mode.add_argument("--kind")
     route.add_argument("--source-id")
+    route.add_argument("--on-renewal", action="store_true")
     timing = route.add_mutually_exclusive_group()
     timing.add_argument("--after-task")
     timing.add_argument("--ready-only", action="store_true")

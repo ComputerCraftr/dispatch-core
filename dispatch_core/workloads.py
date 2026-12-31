@@ -327,7 +327,7 @@ def _verify_ceiling(
         raise ValueError("unverified tooling history") from exc
 
 
-def _release_contract(old: dict[str, Any], rules: dict[str, Any]) -> dict[str, Any]:
+def release_contract(old: dict[str, Any], rules: dict[str, Any]) -> dict[str, Any]:
     expected = old | {"revision": old["revision"] + 1}
     if "reviewed_pin" not in rules:
         return expected
@@ -395,7 +395,7 @@ def _verify_peer(
             or not re.fullmatch("[0-9a-f]{64}", prior)
             or prior == rules["release"]
             or fingerprint(new | {"executor": old["executor"]})
-            != fingerprint(_release_contract(old, rules))
+            != fingerprint(release_contract(old, rules))
         ):
             raise ValueError("release-only renewal changed workload")
 

@@ -216,6 +216,17 @@ for a slot does not expire the task. This option cannot be combined with
 The command returns an armed identity. Check the journal for admission,
 execution and the resulting notification separately.
 
+### Staging during a broker upgrade
+
+Add `--on-renewal` to `--after-task` or `--ready-only` to record the exact
+source and expected replacement binding before the worker reconnects.
+This requires a locally approved broker release with the same executor package.
+The admission window is 30 minutes from staging. No waiting process is needed.
+The wake service rechecks the active producer and the authenticated peer's
+exact lane registration. A status notice alone cannot grant admission.
+A changed source, different binding or missed deadline leaves the request
+unadmitted. Check the approved record and journal before issuing another request.
+
 ### Immediate submission
 
 Run `dispatch --config /absolute/path/headless.json route --kind audit-v1`.

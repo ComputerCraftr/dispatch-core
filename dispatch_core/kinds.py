@@ -39,7 +39,8 @@ def _arm(config: Path, record: dict[str, object], parent_id: str) -> str:
                 after,
             ).fetchone()
         )
-    record["admit_by"] = int(time.time()) + int(params["timeout"]) + 120
+    if "registered_peer" not in record:
+        record["admit_by"] = int(time.time()) + int(params["timeout"]) + 120
 
     def unclaimed() -> None:
         for path in directory.glob("*.json"):
@@ -56,13 +57,21 @@ def submit(
     *,
     after_task: str | None = None,
     ready_only: bool = False,
+    on_renewal: bool = False,
 ) -> str:
     """Resolve a source through the fixed operator verifier, with history opt-in."""
     if type(ready_only) is not bool or (ready_only and after_task is not None):
         raise ValueError("ready-only and successor are mutually exclusive")
     routing.lanes([lane])
     template = config.parent / "kinds" / (lane + ".json")
-    raw = setup.private_json(template)
+    current = setup.private_json(template)
+    raw = current
+    peer = None
+    if on_renewal:
+        from .renewal import staged_producer
+
+        approval.require(ready_only or after_task is not None)
+        raw, peer = staged_producer(config, lane, current)
     policy = workloads.resolve(lane, raw, producer=True)
     caps = fields(policy["caps"], {"cpu", "memory", "disk", "timeout"})
     argv = list(arguments(policy["source_argv"]))
@@ -111,7 +120,9 @@ def submit(
         admit_by=int(time.time()) + 120,
         kind_sha256=approval.sha(routing.encode(raw)),
     )
-    approval.require(setup.private_json(template) == raw)
+    if peer is not None:
+        record.update(registered_peer=peer, admit_by=int(time.time()) + 1800)
+    approval.require(setup.private_json(template) in (current, raw))
     approval.require(workloads.resolve(lane, raw, producer=True) == policy)
     if after_task is not None:
         return _arm(config, record, after_task)
