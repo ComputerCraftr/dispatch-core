@@ -358,8 +358,9 @@ class ContinuationTests(unittest.TestCase):
             policy: str,
             *,
             after: tuple[str, str, str] | None = None,
+            registered_peer: object = None,
         ) -> None:
-            queue(journal, offer, policy, after=after)
+            queue(journal, offer, policy, after=after, registered_peer=registered_peer)
             raise RuntimeError("stopped after commit")
 
         with (
