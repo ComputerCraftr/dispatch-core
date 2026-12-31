@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -19,10 +20,16 @@ from unittest.mock import patch
 
 if TYPE_CHECKING or sys.platform == "linux":
     from dispatch_core import guardian_binding as bridge
-    from dispatch_core import lease_guard, routing
+    from dispatch_core import lease_guard, routing, workloads
+    from verified_tooling.git_support.source_revision import Repository
     from verified_tooling.process import guardian_seal
     from verified_tooling.process import guardian_service as service
     from verified_tooling.process.process_group import run_group
+
+
+def ready_only(handler: object, *, ready: Callable[[int], None]) -> None:
+    ready(os.getuid())
+
 
 Y1 = (
     "Double_Reverse_Quadratic_Y1_Certificate",
@@ -46,6 +53,7 @@ class BindingTests(unittest.TestCase):
         )
         self.addCleanup(self.server.close)
         self.addCleanup(self.client.close)
+        self.revoke = self.enterContext(patch.object(service, "revoke_authorized"))
         self.publish = self.enterContext(patch.object(service, "publish_authorized"))
         self.enterContext(patch.object(service, "verify_input"))
         self.enterContext(patch.object(service, "verify_seal"))
@@ -102,6 +110,8 @@ class BindingTests(unittest.TestCase):
             "9" * 64,
             "a" * 64,
             "c" * 64,
+            "1" * 40,
+            "2" * 40,
         )
         return bridge.Admission(
             self.root / "never-used",
@@ -299,6 +309,7 @@ class BindingTests(unittest.TestCase):
         with patch.object(service, "serve", return_value=11) as serve:
             result = a.serve_bound(self.server, 222, 222, 64, lambda _: nullcontext())
         self.assertEqual(result, 11)
+        self.revoke.assert_called_once_with(self.publish.call_args.args[0])
         self.assertEqual(self.server.recv(65), packet)
         serve.assert_called_once_with(self.server, os.getuid(), 222, 222, 64)
 
@@ -342,3 +353,199 @@ class BindingTests(unittest.TestCase):
                 with self.assertRaises(PermissionError):
                     bridge.verify_environment(self.root, original)
                 path.write_text("original")
+
+    def _accept_socket(self, uid: int) -> Callable[..., int]:
+        def accept(
+            handler: Callable[[socket.socket, int, int, int, int], int],
+            *,
+            ready: object,
+        ) -> int:
+            return handler(self.server, uid, 222, 222, 64)
+
+        return accept
+
+    def test_controller_routes_only_the_enrolled_socket(self) -> None:
+        a = self.admission()
+        self.send(a)
+        with (
+            patch.object(
+                service,
+                "service",
+                side_effect=self._accept_socket(os.getuid() + 1),
+            ),
+            self.assertRaises(PermissionError),
+        ):
+            bridge.serve_controller(a, lambda: None, lambda _: nullcontext())
+        self.publish.assert_not_called()
+        with (
+            patch.object(
+                service,
+                "service",
+                side_effect=self._accept_socket(os.getuid()),
+            ),
+            patch.object(service, "serve", return_value=0) as serve,
+        ):
+            bridge.serve_controller(a, lambda: None, lambda _: nullcontext())
+        serve.assert_called_once_with(self.server, os.getuid(), 222, 222, 64)
+        self.revoke.assert_not_called()
+
+    def test_failed_supervision_revokes(self) -> None:
+        a = self.admission()
+        self.send(a)
+        with (
+            patch.object(service, "serve", side_effect=TimeoutError),
+            self.assertRaises(TimeoutError),
+        ):
+            a.serve_bound(self.server, 222, 222, 64, lambda _: nullcontext())
+        self.revoke.assert_called_once_with(self.publish.call_args.args[0])
+
+    def test_lost_lease_revokes_before_return(self) -> None:
+        a = self.admission()
+        self.send(a)
+        with a.bind(self.server) as refresh:
+            self.lease.side_effect = TimeoutError
+            with self.assertRaises(TimeoutError):
+                refresh()
+            self.revoke.assert_called_once_with(self.publish.call_args.args[0])
+            with self.assertRaises(lease_guard.LeaseLost):
+                refresh()
+
+    def test_initial_scan_is_lease_bounded(self) -> None:
+        a = self.admission()
+        self.send(a)
+        with (
+            patch.object(service, "verify_seal", side_effect=TimeoutError) as seal,
+            self.assertRaises(TimeoutError),
+            a.bind(self.server),
+        ):
+            self.fail()
+        self.assertEqual(seal.call_args.args[0].deadline_ns, self.now + 10**10)
+        self.publish.assert_not_called()
+        self.revoke.assert_not_called()
+
+    def test_prelaunch_gate_requires_live_identity_and_lease(self) -> None:
+        a = self.admission()
+        releases: list[int] = []
+
+        def release() -> None:
+            releases.append(1)
+
+        with patch.object(service, "service", side_effect=ready_only):
+            with self.assertRaises(PermissionError):
+                bridge.serve_controller(
+                    replace(a, launcher=replace(a.launcher, generation=6)),
+                    release,
+                    lambda _: nullcontext(),
+                )
+            self.lease.return_value = ("expired", 0)
+            with self.assertRaises(lease_guard.LeaseLost):
+                bridge.serve_controller(a, release, lambda _: nullcontext())
+            self.assertFalse(releases)
+            self.lease.return_value = ("active", self.now + 10**10)
+            bridge.serve_controller(a, release, lambda _: nullcontext())
+            self.assertEqual(releases, [1])
+        self.publish.assert_not_called()
+
+    def test_gate_holds_changed_image_source_or_lease(self) -> None:
+        a = self.admission()
+        releases: list[int] = []
+
+        def release() -> None:
+            releases.append(1)
+
+        with patch.object(service, "service", side_effect=ready_only):
+            for policy in (
+                replace(a.policy, source="8" * 40),
+                replace(a.policy, tree="8" * 40),
+            ):
+                with self.assertRaises(ValueError):
+                    bridge.serve_controller(
+                        replace(a, policy=policy), release, lambda _: nullcontext()
+                    )
+            self.image.side_effect = PermissionError("unapproved launcher")
+            with self.assertRaises(PermissionError):
+                bridge.serve_controller(a, release, lambda _: nullcontext())
+            self.image.side_effect = None
+            self.lease.side_effect = [("active", self.now + 10**10), ("expired", 0)]
+            with self.assertRaises(lease_guard.LeaseLost):
+                bridge.serve_controller(a, release, lambda _: nullcontext())
+        self.assertFalse(releases)
+        self.publish.assert_not_called()
+
+    def test_local_policy_requires_exact_objects_and_exclusive_proof_profile(
+        self,
+    ) -> None:
+        from unittest.mock import create_autospec
+
+        repo = create_autospec(Repository, instance=True)
+        repo.origin = "https://github.com/example/sample.git"
+        repo.root = self.root
+        repo.anchor = "1" * 40
+        repo.git.return_value = "3" * 40
+        caps = dict(cpu=4, memory=6 << 30, disk=12 << 30, timeout=680)
+        sessions = ["First", "Second"]
+        selection = dict(
+            role="sample-literal",
+            paths=["proofs/Source.thy"],
+            sessions=sessions,
+            caps=caps,
+            session_timeout=300,
+            adapter="d" * 64,
+        )
+        spec: dict[str, object] = dict(
+            schema="dispatch-workload-v1",
+            lane="sample-literal-proof-v1",
+            capability="guarded-proof-v1",
+            revision=1,
+            inputs=dict(
+                origin=repo.origin,
+                anchor=repo.anchor,
+                selection=routing.encode(selection).decode(),
+            ),
+            producer="a" * 64,
+            executor="b" * 64,
+            caps=caps,
+            priority=0,
+            exclusive=["proof"],
+            attachment="sha256-bytes-v1",
+        )
+        identity: dict[str, object] = dict(
+            source="2" * 40,
+            tree="4" * 40,
+            pin="3" * 40,
+            base=repo.anchor,
+            sessions=sessions,
+            devtools="3" * 40,
+        )
+        seals = dict(
+            interpreter="1" * 64, launcher_environment="2" * 64, runtime="3" * 64
+        )
+
+        def read(
+            contract: dict[str, object], local: dict[str, object]
+        ) -> bridge.Approval:
+            return bridge.Approval.from_profile(
+                repo,
+                contract,
+                approved_binding=workloads.fingerprint(contract),
+                identity=local,
+                seals=seals,
+            )
+
+        with patch.object(bridge, "approved_history", return_value=("4" * 40, ())):
+            self.assertEqual(read(spec, identity).sessions, tuple(sessions))
+            for change in (
+                dict(tree="5" * 40),
+                dict(pin="6" * 40),
+                dict(devtools="7" * 40),
+                dict(sessions=sessions[::-1]),
+            ):
+                with self.assertRaises(ValueError):
+                    read(spec, identity | change)
+            for amendment in (
+                dict(lane="sample-literal-stage-v1"),
+                dict(exclusive=list[str]()),
+                dict(caps=caps | {"cpu": 8}),
+            ):
+                with self.assertRaises(ValueError):
+                    read(spec | amendment, identity)

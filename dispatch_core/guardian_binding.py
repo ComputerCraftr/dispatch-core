@@ -14,10 +14,14 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from verified_tooling.git_support.candidate import approved_history
+from verified_tooling.git_support.proof_job import Policy
+from verified_tooling.git_support.source_revision import Repository, oid
 from verified_tooling.process import guardian_seal, linux_guardian
 from verified_tooling.process import guardian_service as service
 
-from . import lease_guard, routing
+from . import lease_guard, routing, workloads
+from .fields import fields
 
 _PYTHON = Path("/opt/dispatch-guardian/venv/bin/python")
 _LAUNCH = service.STATE / "nc/proof/launch"
@@ -45,11 +49,89 @@ class Approval:
     interpreter: str
     runtime: str
     launcher_environment: str
+    source: str
+    tree: str
+
+    @classmethod
+    def from_profile(
+        cls,
+        repo: Repository,
+        contract: object,
+        *,
+        approved_binding: str,
+        identity: object,
+        seals: object,
+    ) -> Approval:
+        """Join a registered profile with separately authorized source and image identities."""
+        spec = workloads.renewal_contract(contract, executor=True)
+        inputs = fields(spec["inputs"], {"origin", "anchor", "selection"})
+        local = fields(
+            identity, {"source", "tree", "pin", "base", "sessions", "devtools"}
+        )
+        images = fields(seals, {"interpreter", "runtime", "launcher_environment"})
+        if (
+            workloads.fingerprint(spec) != approved_binding
+            or spec["capability"] != "guarded-proof-v1"
+            or spec.get("attachment") != "sha256-bytes-v1"
+            or "source_mode" in spec
+            or spec["exclusive"] != ["proof"]
+            or inputs["origin"] != repo.origin
+            or inputs["anchor"] != repo.anchor
+            or local["base"] != repo.anchor
+            or any(
+                not isinstance(v, str) or not re.fullmatch("[a-f0-9]{64}", v)
+                for v in images.values()
+            )
+        ):
+            raise ValueError("unapproved proof profile")
+        policy = Policy.parse(repo, inputs["selection"])
+        role = policy.candidate.role
+        if (
+            spec["lane"] != role + "-proof-v1"
+            or spec["caps"] != policy.caps
+            or policy.caps != dict(cpu=4, memory=6 << 30, disk=12 << 30, timeout=680)
+            or policy.session_timeout != 300
+            or list(policy.sessions) != local["sessions"]
+        ):
+            raise ValueError("proof profile mismatch")
+        if os.geteuid() == 0:
+            raise PermissionError(
+                "inspect staged Git objects outside the privileged service"
+            )
+        source = oid(local["source"])
+        actual, _ = approved_history(
+            repo.root, repo.anchor, source, policy.candidate.paths
+        )
+        if (
+            actual != oid(local["tree"])
+            or repo.git("rev-parse", source + ":devtools") != oid(local["devtools"])
+            or any(
+                repo.git("rev-parse", commit + ":verified_tooling") != oid(local["pin"])
+                for commit in (source, repo.anchor)
+            )
+        ):
+            raise ValueError("unapproved staged proof objects")
+        return cls(
+            spec["lane"],
+            role,
+            approved_binding,
+            repo.anchor,
+            oid(local["pin"]),
+            policy.sessions,
+            policy.adapter,
+            images["interpreter"],
+            images["runtime"],
+            images["launcher_environment"],
+            oid(local["source"]),
+            oid(local["tree"]),
+        )
 
     def request(self, offer: routing.Offer, scratch: Path) -> bytes:
         data = json.loads(offer.parameters)
         if (
-            self.role not in ("nc-y1", "nc-comma")
+            not re.fullmatch("[a-z][a-z0-9-]{1,49}", self.role)
+            or data["source"] != self.source
+            or data["tree"] != self.tree
             or self.lane != self.role + "-proof-v1"
             or offer.lane != self.lane
             or offer.binding != self.binding
@@ -158,7 +240,9 @@ def capture_spawn(
     return capture
 
 
-def verify_launch_image(pid: int, policy: Approval) -> None:
+def verify_launch_image(
+    pid: int, policy: Approval, *, deadline_ns: int | None = None
+) -> None:
     """Check the live executable, fixed command and operator-approved adapter."""
     exe = Path(f"/proc/{pid}/exe")
     service.trusted(_PYTHON.parent)
@@ -173,16 +257,20 @@ def verify_launch_image(pid: int, policy: Approval) -> None:
         != b"\0".join(map(os.fsencode, _ARGS)) + b"\0"
     ):
         raise PermissionError("unapproved launcher image")
-    verify_environment(_PYTHON.parent.parent, policy.launcher_environment)
+    verify_environment(
+        _PYTHON.parent.parent, policy.launcher_environment, deadline_ns=deadline_ns
+    )
 
 
-def verify_environment(root: Path, expected: str) -> None:
+def verify_environment(
+    root: Path, expected: str, *, deadline_ns: int | None = None
+) -> None:
     """Require a sealed launcher environment, including site and startup files."""
     service.trusted(root)
     guardian_seal.runtime_mount(root, Path("/proc/self/mountinfo").read_text())
     if (
         not re.fullmatch("[a-f0-9]{64}", expected)
-        or guardian_seal.measure(root) != expected
+        or guardian_seal.measure(root, deadline_ns=deadline_ns) != expected
     ):
         raise PermissionError("unapproved launcher environment")
 
@@ -237,18 +325,15 @@ class Admission:
             if state != "active":
                 raise lease_guard.LeaseLost("inactive initial guardian lease")
             initial = min(initial, self.started_ns + 680_000_000_000)
-            replace(item, deadline_ns=initial).check(
-                pid, self.launcher.ticks, packet, self.launcher.boot
-            )
-            service.verify_seal(item)
+            provisional = replace(item, deadline_ns=initial)
+            provisional.check(pid, self.launcher.ticks, packet, self.launcher.boot)
+            service.verify_seal(provisional)
             if time.monotonic_ns() >= initial:
                 raise lease_guard.LeaseLost("guardian lease elapsed during seal check")
             stopped = False
 
-            def refresh() -> service.Permit:
+            def advance() -> service.Permit:
                 nonlocal item, stopped
-                if stopped:
-                    raise lease_guard.LeaseLost("closed admission")
                 stopped = True
                 state, deadline = lease_guard.request_deadline(self.config, self.offer)
                 deadline = min(deadline, self.started_ns + 680_000_000_000)
@@ -256,10 +341,15 @@ class Admission:
                     item.deadline_ns and time.monotonic_ns() >= item.deadline_ns
                 ):
                     raise lease_guard.LeaseLost("inactive guardian lease")
-                verify_launch_image(pid, self.policy)
+                previous = item.deadline_ns or initial
+                verify_launch_image(
+                    pid, self.policy, deadline_ns=min(previous, deadline)
+                )
                 self.launcher.check(pid, fd)
                 current = replace(item, deadline_ns=deadline)
                 current.check(pid, self.launcher.ticks, packet, self.launcher.boot)
+                if item.deadline_ns and time.monotonic_ns() >= previous:
+                    raise lease_guard.LeaseLost("expired during launcher scan")
                 if not item.deadline_ns and time.monotonic_ns() >= initial:
                     raise lease_guard.LeaseLost("initial guardian lease elapsed")
                 if deadline > item.deadline_ns:
@@ -270,8 +360,28 @@ class Admission:
                 stopped = False
                 return item
 
+            def invalidate() -> None:
+                nonlocal stopped
+                stopped = True
+                if item.deadline_ns:
+                    service.revoke_authorized(item)
+
+            def refresh() -> service.Permit:
+                if stopped:
+                    raise lease_guard.LeaseLost("closed admission")
+                try:
+                    return advance()
+                except BaseException:
+                    invalidate()
+                    raise
+
             refresh()
-            yield refresh
+            try:
+                yield refresh
+            except BaseException:
+                if not stopped:
+                    invalidate()
+                raise
         finally:
             stopped = True
             os.close(fd)
@@ -287,5 +397,62 @@ class Admission:
         ],
     ) -> int:
         """Run VT on the same authenticated socket under the controller's lease loop."""
-        with self.bind(conn) as refresh, renewals(refresh):
-            return service.serve(conn, self.control_uid, uid, gid, pids)
+
+        class FailedExit(Exception):
+            pass
+
+        status = -1
+        try:
+            with self.bind(conn) as refresh:
+                with renewals(refresh):
+                    status = service.serve(conn, self.control_uid, uid, gid, pids)
+                if status != 0:
+                    raise FailedExit
+                # A renewal loop may have observed loss as the child exited.
+                refresh()
+                return status
+        except FailedExit:
+            return status
+
+
+def serve_controller(
+    admission: Admission,
+    release_launcher: Callable[[], None],
+    renewals: Callable[[Callable[[], service.Permit]], AbstractContextManager[None]],
+) -> None:
+    """One trusted, pre-pinned claim. VT owns preflight, socket and supervision."""
+
+    def bound(conn: socket.socket, control: int, uid: int, gid: int, pids: int) -> int:
+        if control != admission.control_uid:
+            raise PermissionError("different enrolled controller")
+        ready, _, _ = select.select([conn], [], [], 3)
+        if not ready:
+            raise TimeoutError("missing launcher request")
+        return admission.serve_bound(conn, uid, gid, pids, renewals)
+
+    def ready(control: int) -> None:
+        launcher = admission.launcher
+        offer = admission.offer
+        if control != admission.control_uid or (
+            launcher.task,
+            launcher.generation,
+            launcher.worker,
+        ) != (offer.task, offer.claim_gen, offer.worker):
+            raise PermissionError("unmatched launcher authority")
+        admission.policy.request(offer, admission.scratch)
+        state, until = lease_guard.request_deadline(admission.config, offer)
+        now = time.monotonic_ns()
+        if state != "active" or not 0 < admission.started_ns <= now < min(
+            until, admission.started_ns + 680_000_000_000
+        ):
+            raise lease_guard.LeaseLost("expired before launcher release")
+        launcher.check(launcher.pid, launcher.fd)
+        limit = min(until, admission.started_ns + 680_000_000_000)
+        verify_launch_image(launcher.pid, admission.policy, deadline_ns=limit)
+        launcher.check(launcher.pid, launcher.fd)
+        state, renewed = lease_guard.request_deadline(admission.config, offer)
+        if state != "active" or time.monotonic_ns() >= min(renewed, limit):
+            raise lease_guard.LeaseLost("lease lost during prelaunch verification")
+        release_launcher()
+
+    service.service(bound, ready=ready)
