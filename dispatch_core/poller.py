@@ -248,10 +248,36 @@ def require_drained_lane(
         raise ValueError("worker lane is not drained")
 
 
+def _enroll_approved(config: Path, settings: Settings) -> None:
+    enrollments = setup.private_json(config).get("portable_enrollments", {})
+    if not isinstance(enrollments, dict):
+        raise ValueError("invalid portable enrollments")
+    if enrollments:
+        from . import renewal
+
+        journal = settings.spool / "poller.sqlite"
+        for lane, value in cast(dict[str, object], enrollments).items():
+            existing = setup.private_json(settings.worker_config).get("targets")
+            if not isinstance(existing, dict):
+                raise ValueError("invalid worker targets")
+            if lane not in settings.lanes or (
+                lane not in existing
+                and any(item.lane == lane for item in pending(journal))
+            ):
+                raise ValueError("portable enrollment lane not available")
+            entry = fields(value, {"project", "shell"})
+            if not all(isinstance(entry[key], str) for key in ("project", "shell")):
+                raise ValueError("invalid portable enrollment paths")
+            renewal.enroll_portable(
+                config, lane, Path(entry["project"]), Path(entry["shell"])
+            )
+
+
 def serve(config: Path) -> None:
     """One foreground discovery PID; child claims remain durably fenced."""
     settings = read_settings(config)
     with exclusive(settings):
+        _enroll_approved(config, settings)
         enabled = setup.private_json(config).get("renew_lanes", [])
         if enabled:
             from . import renewal

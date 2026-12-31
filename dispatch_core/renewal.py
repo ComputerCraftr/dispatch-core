@@ -28,6 +28,118 @@ HELLO = b"dispatch-capability-challenge-v1:"
 REGISTER = b"dispatch-capability-register-v1:"
 
 
+def _portable_contract(
+    shell: dict[str, Any], report: dict[str, Any], producer: str
+) -> dict[str, Any]:
+    from verified_tooling.git_support.portable_check import templates, verify_selection
+
+    expected = {
+        "schema",
+        "lane",
+        "revision",
+        "capability",
+        "inputs",
+        "caps",
+        "priority",
+        "exclusive",
+    }
+    if "attachment" in shell:
+        expected.add("attachment")
+    fields(shell, expected)
+    contract = workloads.renewal_contract(
+        shell | {"producer": producer}, executor=False
+    )
+    inputs = workloads.contract_inputs(contract["inputs"])
+    if (
+        contract["revision"] != 1
+        or contract["capability"] != "portable-check-v1"
+        or set(inputs) != {"origin", "anchor", "selection"}
+        or re.fullmatch(r"[a-f0-9]{40}", inputs["anchor"]) is None
+    ):
+        raise ValueError("invalid portable enrollment scope")
+    verify_selection(inputs["selection"], contract["caps"], "attachment" in contract)
+    if report["shell"] != workloads.fingerprint(shell):
+        raise ValueError("portable shell mismatch")
+    _, worker = templates("DISPATCH_PARAMETERS_FILE")
+    executor = workloads.capability_fingerprint(
+        worker,
+        report["project"],
+        report["runtime"],
+        {name: report["package"] for name in worker},
+    )
+    return contract | {"executor": executor}
+
+
+def _accept_portable(
+    journal: Path,
+    peer: str,
+    lane: str,
+    authority: Path,
+    trusted: dict[str, Any],
+    policy: dict[str, Any],
+    value: object,
+) -> bytes:
+    from verified_tooling.git_support.portable_check import templates
+    from verified_tooling.git_support.source_revision import Repository
+
+    rule = fields(policy, {"schema", "peer", "release", "package", "shell"})
+    report = fields(
+        value, {"peer", "release", "project", "runtime", "package", "shell"}
+    )
+    if (
+        report["peer"] != peer
+        or peer != rule["peer"]
+        or report["release"] != rule["release"]
+        or report["package"] != rule["package"]
+        or workloads.installed_digest("verified_tooling") != rule["package"]
+        or any(
+            not isinstance(v, str) or re.fullmatch(r"[a-f0-9]{64}", v) is None
+            for v in report.values()
+        )
+    ):
+        raise ValueError("unapproved portable measurement")
+    shell = cast(dict[str, Any], rule["shell"])
+    project = Path(str(trusted["project"]))
+    inputs = workloads.contract_inputs(shell["inputs"])
+    Repository(project, inputs["origin"], inputs["anchor"])
+    source, _ = templates("DISPATCH_PARAMETERS_FILE")
+    producer = workloads.capability_digest(source, Path(sys.executable), project)
+    contract = _portable_contract(shell, report, producer)
+    if contract["lane"] != lane:
+        raise ValueError("wrong portable lane")
+    local = {
+        "contract": str(trusted["contract"]),
+        "contract_sha256": "0" * 64,
+        "capability": contract["capability"],
+        "project": str(project),
+        "runtime": sys.executable,
+        "executable_sha256": report["runtime"],
+        **source,
+    }
+    fresh = _materialize(local, contract, producer=True)
+    raw = routing.encode(contract)
+    if len(raw) > 8160:
+        raise ValueError("oversized registration reply")
+    with database.transaction(journal) as db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS registrations(peer TEXT,lane TEXT,revision INTEGER,binding TEXT,measurement TEXT,PRIMARY KEY(peer,lane))"
+        )
+        old = db.execute(
+            "SELECT revision,binding,measurement FROM registrations WHERE peer=? AND lane=?",
+            (peer, lane),
+        ).fetchone()
+        desired = (1, workloads.fingerprint(contract), workloads.fingerprint(report))
+        if old is not None and old != desired:
+            raise ValueError("conflicting portable registration")
+        if old is None:
+            db.execute(
+                "INSERT INTO registrations VALUES(?,?,?,?,?)", (peer, lane, *desired)
+            )
+    _pin(authority.with_suffix(".accepted"), routing.encode(fresh))
+    _pin(Path(str(trusted["active"])), routing.encode(fresh))
+    return raw
+
+
 def _publish(path: Path, payload: bytes) -> None:
     setup.publish_file(path, payload, 0o600)
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -261,6 +373,8 @@ def _registered_response(
     policy: dict[str, Any],
     value: object,
 ) -> bytes:
+    if policy.get("schema") == "dispatch-portable-enrollment-v1":
+        return _accept_portable(journal, peer, lane, authority, trusted, policy, value)
     derived = policy.get("schema") == "dispatch-derived-stage-v1"
     legacy = policy.get("schema") == "dispatch-legacy-source-migration-v1"
     if derived:
@@ -335,7 +449,8 @@ def handler(
     policy = cast(dict[str, Any], policy)
     legacy = policy.get("schema") == "dispatch-legacy-source-migration-v1"
     derived = policy.get("schema") == "dispatch-derived-stage-v1"
-    if not legacy and not derived:
+    portable = policy.get("schema") == "dispatch-portable-enrollment-v1"
+    if not legacy and not derived and not portable:
         policy = fields(
             policy,
             {"peer", "previous_package", "package", "release", "templates", "contract"},
@@ -462,6 +577,67 @@ def renew(config: Path, lane: str) -> None:
         or old["anchor"] != new["anchor"]
     ):
         raise ValueError("wrong renewal authority")
+    targets[lane] = _materialize(local, contract, producer=False)
+    if routing.encode(setup.private_json(worker)) != before:
+        raise ValueError("worker settings changed")
+    _publish(worker, routing.encode(data))
+
+
+def enroll_portable(config: Path, lane: str, project: Path, shell_path: Path) -> None:
+    """Enroll only a locally approved fixed portable capability."""
+    from verified_tooling.git_support.portable_check import templates
+
+    cfg = setup.private_json(config)
+    if lane not in routing.lanes(cfg["lanes"]):
+        raise ValueError("unapproved portable lane")
+    if (
+        not project.is_absolute()
+        or project.resolve(strict=True) != project
+        or not project.is_dir()
+    ):
+        raise ValueError("invalid portable project")
+    worker = Path(str(cfg["worker_config"]))
+    data = setup.private_json(worker)
+    before = routing.encode(data)
+    targets = data["targets"]
+    if not isinstance(targets, dict):
+        raise ValueError("invalid targets")
+    targets = cast(dict[str, Any], targets)
+    shell = setup.private_json(shell_path)
+    report = dict(
+        peer=cfg["local_pin"],
+        release=workloads.installed_digest("dispatch_core"),
+        project=routing.digest(str(project).encode()),
+        runtime=routing.digest(Path(sys.executable).read_bytes()),
+        package=workloads.installed_digest("verified_tooling"),
+        shell=workloads.fingerprint(shell),
+    )
+    if lane in targets:
+        local = cast(dict[str, Any], targets[lane])
+        workloads.resolve(lane, local, producer=False)
+        current = setup.private_json(Path(str(local["contract"])))
+        producer = current["producer"]
+        if not isinstance(producer, str) or current != _portable_contract(
+            shell, report, producer
+        ):
+            raise ValueError("existing portable target differs from approval")
+        return
+    contract = _exchange(config, lane, report)
+    if (
+        contract != _portable_contract(shell, report, contract["producer"])
+        or contract["lane"] != lane
+    ):
+        raise ValueError("portable contract differs from local approval")
+    _, worker_templates = templates("DISPATCH_PARAMETERS_FILE")
+    local = dict(
+        contract=str(shell_path),
+        contract_sha256="0" * 64,
+        capability=contract["capability"],
+        project=str(project),
+        runtime=sys.executable,
+        executable_sha256=report["runtime"],
+        **worker_templates,
+    )
     targets[lane] = _materialize(local, contract, producer=False)
     if routing.encode(setup.private_json(worker)) != before:
         raise ValueError("worker settings changed")

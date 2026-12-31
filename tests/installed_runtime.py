@@ -342,6 +342,11 @@ def main() -> None:
         script = 'import importlib.metadata as m, importlib.util as u, pathlib, sys, dispatch_core, verified_tooling.process; from dispatch_core import cli; from verified_tooling.process import process_group; assert cli.run_group is process_group.run_group; p=pathlib.Path(dispatch_core.__file__).resolve(); q=pathlib.Path(verified_tooling.__file__).resolve(); assert p.is_relative_to(pathlib.Path(sys.prefix).resolve()); assert q.is_relative_to(pathlib.Path(sys.prefix).resolve()); assert m.distribution("dispatch-core").requires == ["verified-tooling==0.1.0"]; assert u.find_spec("pip") is None; print(p)'
 
         run([str(python), "-I", "-B", "-c", script], cwd=scratch, env=env)
+        run(
+            [str(python), "-IB", str(ROOT / "tests/installed_enrollment.py")],
+            cwd=scratch,
+            env=env,
+        )
         smoke(python, scratch, env)
         if any(
             p.name == "__pycache__" or p.suffix in (".pyc", ".pyo")
