@@ -637,6 +637,23 @@ def serve_worker(config_path: Path, *, idle_seconds: float = 0.25) -> None:
         _service_stop.clear()
 
 
+def _route(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    module = "kinds" if args.kind else "approval"
+    producer = importlib.import_module(f"{__package__}.{module}")
+    if args.source_id is not None and not args.kind:
+        parser.error("--source-id requires --kind")
+    if args.after_task is not None and not args.kind:
+        parser.error("--after-task requires --kind")
+    task = (
+        producer.submit(
+            args.config, args.kind, args.source_id, after_task=args.after_task
+        )
+        if args.kind
+        else producer.submit(args.config, args.task)
+    )
+    print(json.dumps({"armed" if args.after_task is not None else "task": task}))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -682,20 +699,7 @@ def main() -> None:
             claim = start_worker(args.config).run_once()
             print(json.dumps({"task": claim.task if claim else None}))
     elif args.action == "route":
-        module = "kinds" if args.kind else "approval"
-        producer = importlib.import_module(f"{__package__}.{module}")
-        if args.source_id is not None and not args.kind:
-            parser.error("--source-id requires --kind")
-        if args.after_task is not None and not args.kind:
-            parser.error("--after-task requires --kind")
-        task = (
-            producer.submit(
-                args.config, args.kind, args.source_id, after_task=args.after_task
-            )
-            if args.kind
-            else producer.submit(args.config, args.task)
-        )
-        print(json.dumps({"armed" if args.after_task is not None else "task": task}))
+        _route(parser, args)
     else:
         receiver = importlib.import_module(f"{__package__}.receiver")
         receiver.serve(args.config)
