@@ -393,7 +393,7 @@ def _verify_peer(
         if (
             not isinstance(prior, str)
             or not re.fullmatch("[0-9a-f]{64}", prior)
-            or prior == rules["release"]
+            or (prior == rules["release"] and "reviewed_pin" not in rules)
             or fingerprint(new | {"executor": old["executor"]})
             != fingerprint(release_contract(old, rules))
         ):

@@ -195,6 +195,16 @@ class RenewalTests(unittest.TestCase):
             self.assertEqual(result["inputs"], contract["inputs"])
             self.assertEqual(check.call_args.args[2], selection["approved_pin"])
             self.assertEqual(check.call_args.args[1]["approved_pin"], pin)
+            same = policy | {"previous_release": report["release"]}
+            self.assertEqual(
+                verify_renewal(old, same, report, peer, project=project), result
+            )
+            for changed in (
+                {"reviewed_pin": selection["approved_pin"]},
+                {"reviewed_pin": "0" * 40},
+            ):
+                with self.assertRaises(ValueError):
+                    verify_renewal(old, same | changed, report, peer, project=project)
             check.side_effect = ValueError("unpublished or stale")
             with self.assertRaisesRegex(ValueError, "unpublished"):
                 verify_renewal(old, policy, report, peer, project=project)

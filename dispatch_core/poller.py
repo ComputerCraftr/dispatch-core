@@ -669,6 +669,39 @@ def _exchange_status(config: Path, journal: Path, bindings: dict[str, str]) -> N
     control.observe(journal, bindings)
 
 
+def _refresh_idle(
+    config: Path,
+    settings: Settings,
+    bindings: dict[str, str],
+    deadline: float,
+    busy: bool,
+) -> float:
+    """A review hint never grants a new capability or starts a job."""
+    from . import renewal
+
+    if busy or time.monotonic() < deadline:
+        return deadline
+    enabled = setup.private_json(config).get("renew_lanes")
+    if not enabled:
+        return time.monotonic() + 60
+    for lane in routing.lanes(enabled):
+        if lane not in bindings:
+            continue
+        try:
+            require_drained_lane(settings.worker_config, lane)
+            renewal.renew(config, lane, refresh=True)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"Review held for {lane} ({type(error).__name__})", file=sys.stderr)
+            continue
+        fresh = cli.target_binding(settings.worker_config, lane)
+        if fresh != bindings[lane]:
+            bindings.update(
+                _open_status(config, settings, settings.spool / "poller.sqlite")
+            )
+
+    return time.monotonic() + 60
+
+
 def _loop(config: Path, settings: Settings) -> None:
     journal = settings.spool / "poller.sqlite"
     children: dict[str, subprocess.Popen[bytes]] = {}
@@ -676,6 +709,7 @@ def _loop(config: Path, settings: Settings) -> None:
     fatal = threading.Event()
     delay = settings.poll_seconds
     bindings = _open_status(config, settings, journal)
+    review_at = 0.0
     try:
         while True:
             if fatal.is_set():
@@ -690,6 +724,9 @@ def _loop(config: Path, settings: Settings) -> None:
                     thread.join()
                     del children[task]
             offers = pending(journal)
+            review_at = _refresh_idle(
+                config, settings, bindings, review_at, any((offers, children))
+            )
             worker = cli.start_worker(settings.worker_config)
             run_offers(
                 config, settings, journal, worker, offers, children, beats, fatal

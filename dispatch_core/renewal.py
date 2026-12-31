@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from . import (
+    ceiling,
     database,
     derived_enrollment,
     legacy_migration,
@@ -195,13 +196,21 @@ def staged_producer(
     trusted = setup.private_json(Path(entry["authority"]))
     rules = workloads.renewal_fields(cast(dict[str, Any], trusted["policy"]))
     active = config.parent / "kinds" / (lane + ".json")
+    scope = ceiling.reviewed_scope(
+        Path(entry["authority"]), str(current["contract_sha256"]), trusted, rules
+    )
+    if scope is not None:
+        _, trusted, rules = scope
     if (
         trusted["active"] != str(active)
         or rules["peer"] != receive["peer_pin"]
         or "previous_release" not in rules
         or rules["release"] != workloads.installed_digest("dispatch_core")
         or rules["package"] != rules["previous_package"]
-        or rules["release"] == rules["previous_release"]
+        or (
+            rules["release"] == rules["previous_release"]
+            and "reviewed_pin" not in rules
+        )
     ):
         raise ValueError("unapproved pending renewal")
     prior = setup.private_json(Path(str(trusted["producer"])))
@@ -248,6 +257,18 @@ def _record(
             raise ValueError("release predecessor measurement mismatch")
         if old and old != row and old[0] >= row[0]:
             raise ValueError("stale or conflicting registration")
+        if (
+            predecessor
+            and old != row
+            and db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='routes' AND type='table'"
+            ).fetchone()
+            and db.execute(
+                "SELECT 1 FROM routes JOIN work ON routes.task=work.id WHERE lane=? AND work.phase IN ('waiting','running','awaiting_remote') LIMIT 1",
+                (contract["lane"],),
+            ).fetchone()
+        ):
+            raise ValueError("active routes block renewal")
         if old != row:
             db.execute(
                 "INSERT OR REPLACE INTO registrations VALUES(?,?,?,?,?)", (*key, *row)
@@ -525,7 +546,7 @@ def handler(
         "release"
     ] != workloads.installed_digest("dispatch_core"):
         raise ValueError("wrong authority for installed release")
-    challenge: tuple[str, float] | None = None
+    challenge: tuple[str, float, str, str] | None = None
 
     def serve(packet: bytes) -> bytes:
         nonlocal challenge
@@ -533,16 +554,25 @@ def handler(
             raise ValueError("invalid enrollment packet")
         prefix = HELLO if packet.startswith(HELLO) else REGISTER
         obj = json.loads(packet[len(prefix) :], object_pairs_hook=pairs)
-        data = fields(
-            obj, {"lane", "nonce"} if prefix == HELLO else {"lane", "nonce", "report"}
-        )
+        data, refresh = ceiling.packet(obj, prefix == HELLO)
         if data["lane"] != lane or not re.fullmatch("[0-9a-f]{64}", data["nonce"]):
             raise ValueError("unexpected registration")
         if prefix == HELLO:
-            challenge = (os.urandom(32).hex(), time.monotonic() + 30)
-            reply: dict[str, object] = {"nonce": challenge[0]}
-            if portable:
+            binding = str(data["binding"]) if refresh else ""
+            challenge = None
+            nonce = os.urandom(32).hex()
+            reply: dict[str, object] = {"nonce": nonce}
+            digest = ""
+            if refresh:
+                digest = ceiling.hint(authority, binding, trusted, policy)
+                reply["review"] = digest or None
+            elif portable:
                 reply["profile"] = policy["shell"]
+            challenge = (
+                (nonce, time.monotonic() + 30, binding, digest)
+                if not refresh or digest
+                else None
+            )
             raw = routing.encode(reply)
         else:
             pending, challenge = challenge, None
@@ -552,15 +582,16 @@ def handler(
                 or time.monotonic() >= pending[1]
             ):
                 raise ValueError("stale registration")
-            raw = _registered_response(
-                journal, peer, lane, authority, trusted, policy, data["report"]
-            )
+            scope = ceiling.confirm(authority, trusted, policy, pending[2], pending[3])
+            raw = _registered_response(journal, peer, lane, *scope, data["report"])
         return transport.Reply(hmac.digest(key, packet + raw, "sha256") + raw)
 
     return serve
 
 
-def _exchange(config: Path, lane: str, report: dict[str, Any] | None) -> dict[str, Any]:
+def _exchange(
+    config: Path, lane: str, report: dict[str, Any] | None, binding: str = ""
+) -> dict[str, Any]:
     peer, port, context, pin, key = sender.connection(config)
     name = str(setup.private_json(config)["server_name"])
 
@@ -578,7 +609,12 @@ def _exchange(config: Path, lane: str, report: dict[str, Any] | None) -> dict[st
             raise ValueError("invalid enrollment reply")
         return cast(dict[str, Any], result)
 
-    hello = send(HELLO, dict(lane=lane, nonce=os.urandom(32).hex()))
+    request = dict(lane=lane, nonce=os.urandom(32).hex())
+    if binding:
+        request["binding"] = binding
+    hello = send(HELLO, request)
+    if binding and not fields(hello, {"nonce", "review"})["review"]:
+        return {}
     if report is None:
         preview = fields(hello, {"nonce", "profile"})["profile"]
         if not isinstance(preview, dict):
@@ -596,7 +632,7 @@ def preview_profile(config: Path, lane: str) -> bytes:
     return routing.encode(profile)
 
 
-def renew(config: Path, lane: str) -> None:
+def renew(config: Path, lane: str, *, refresh: bool = False) -> None:
     """Update only an explicitly enabled installed worker target while drained."""
     cfg = setup.private_json(config)
     if lane not in routing.lanes(cfg["lanes"]):
@@ -627,8 +663,13 @@ def renew(config: Path, lane: str) -> None:
     ):
         raise ValueError("wrong predecessor")
     if local["runtime"] == sys.executable:
-        workloads.resolve(lane, local, producer=False)
-        return
+        if not refresh:
+            workloads.resolve(lane, local, producer=False)
+            return
+        if not ceiling.eligible(previous):
+            return
+    elif refresh:
+        raise ValueError("runtime upgrade required")
     project = Path(local["project"])
     if project.resolve(strict=True) != project or not project.is_dir():
         raise ValueError("invalid project")
@@ -645,7 +686,13 @@ def renew(config: Path, lane: str) -> None:
         templates, workloads.contract_inputs(previous["inputs"])
     ):
         report["templates"] = templates
-    contract = _exchange(config, lane, report)
+    contract = (
+        _exchange(config, lane, report, local["contract_sha256"])
+        if refresh
+        else _exchange(config, lane, report)
+    )
+    if refresh and not ceiling.changed(previous, contract):
+        return
     for key in ("schema", "caps", "lane", "capability", "exclusive", "priority"):
         if previous[key] != contract[key]:
             raise ValueError("changed operating policy")

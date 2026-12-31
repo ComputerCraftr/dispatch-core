@@ -308,6 +308,17 @@ The receiver verifies the previous peer, binding and measurement in the
 same transaction that records the new registration. A lost reply can be
 retried with the exact new measurement. Missing history fails closed.
 
+For a reviewed source-v2 unittest ceiling on the same installation, save a
+private immutable producer snapshot. Beside the lane authority, atomically
+publish a mode 0600 file named `<current-contract-sha256>.review` containing
+only `reviewed_pin` (the independently verified tooling commit) and `producer`
+(the absolute snapshot path). Never take either value from a peer notice.
+With peer status and lane renewal enabled, the idle poller checks at most
+once per minute. The current binding selects the review. Both peers verify
+ancestry and unchanged execution scope. Waiting or active work holds the
+transition. A fresh challenge can recover a lost reply. The next contract
+needs no new review until its approved tooling ceiling changes.
+
 On the executor, enable that existing lane in the private poller configuration
 under `renew_lanes`. Keep its old target declaration intact during staging.
 On startup under the poller lock the new environment measures its own
