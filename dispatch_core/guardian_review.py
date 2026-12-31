@@ -8,6 +8,8 @@ import json
 import os
 import re
 import stat
+from collections.abc import Iterator
+from dataclasses import asdict
 from pathlib import Path
 from typing import cast
 
@@ -225,16 +227,82 @@ def require_scope(request: bytes) -> None:
     _scope(request)
 
 
-def review(permit: service.Permit, group: int) -> None:
-    """Consume independently captured, root-only records for this exact permit."""
-    if os.geteuid() != 0 or type(group) is not int or group <= 0:
-        raise PermissionError("protected review authority required")
+def _authority(permit: service.Permit) -> observer.Scope:
+    if os.geteuid() != 0:
+        raise PermissionError("protected observation authority required")
+    permit.check(
+        permit.owner,
+        permit.ticks,
+        permit.request.encode(),
+        service.BOOT.read_text().strip(),
+    )
     if not re.fullmatch("[a-f0-9]{64}", permit.request) or service.permit() != permit:
         raise ValueError("current guardian permit required")
     request = _read(service.SLOT / "input/request", DOCUMENT_LIMIT)
     if hashlib.sha256(request).hexdigest() != permit.request:
         raise ValueError("request digest mismatch")
     dependency, sessions = _scope(request)
+    return observer.Scope(
+        request,
+        permit.task,
+        permit.generation,
+        permit.runtime,
+        permit.snapshot,
+        dependency,
+        sessions,
+    )
+
+
+def _sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def publish_native(
+    permit: service.Permit,
+    observed: observer.Observation,
+    dependencies: bytes,
+    sessions: Iterator[tuple[bytes, bytes]],
+) -> None:
+    """Trusted host observer only. Never read job paths or accept remote reports."""
+    authority = _authority(permit)
+    observer.observe(authority, observed)
+    document = wire(asdict(observed))
+    if len(document) > DOCUMENT_LIMIT:
+        raise ValueError("oversized observation")
+    parent = service.STATE / "observations"
+    service.trusted(parent)
+    folder = parent / permit.request
+    folder.mkdir(mode=0o700)
+    _sync_directory(parent)
+
+    def persist(name: str, data: bytes, expected: str) -> None:
+        if (
+            type(data) is not bytes
+            or not 0 < len(data) <= CAPTURE_LIMIT
+            or hashlib.sha256(data).hexdigest() != expected
+        ):
+            raise ValueError("invalid native capture")
+        service.record(folder / name, data)
+
+    persist("dependencies", dependencies, authority.dependencies_sha256)
+    for i, (row, pair) in enumerate(zip(observed.sessions, sessions, strict=True)):
+        kernel, afp = pair
+        persist(f"{i}.kernel", kernel, row.kernel_capture_sha256)
+        persist(f"{i}.afp", afp, row.afp_capture_sha256)
+    if _authority(permit) != authority:
+        raise ValueError("changed native authority")
+    service.record(folder / "observation.json", document)
+
+
+def review(permit: service.Permit, group: int) -> None:
+    """Consume independently captured, root-only records for this exact permit."""
+    if type(group) is not int or group <= 0:
+        raise PermissionError("protected review authority required")
+    authority = _authority(permit)
     folder = service.STATE / "observations" / permit.request
     service.trusted(folder)
     raw = _document(folder / "observation.json")
@@ -264,7 +332,7 @@ def review(permit: service.Permit, group: int) -> None:
     )
     if (
         hashlib.sha256(_read(folder / "dependencies", CAPTURE_LIMIT)).hexdigest()
-        != dependency
+        != authority.dependencies_sha256
     ):
         raise ValueError("dependency capture mismatch")
     for i, row in enumerate(observations):
@@ -277,25 +345,12 @@ def review(permit: service.Permit, group: int) -> None:
                 != digest
             ):
                 raise ValueError("proof capture mismatch")
-    authority = observer.Scope(
-        request,
-        permit.task,
-        permit.generation,
-        permit.runtime,
-        permit.snapshot,
-        dependency,
-        sessions,
-    )
     records = observer.observe(authority, captured)
     results = service.STATE / "results"
     service.trusted(results)
     target = results / permit.request
     target.mkdir(mode=0o700)
-    parent = os.open(results, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(parent)
-    finally:
-        os.close(parent)
+    _sync_directory(results)
     os.chown(target, 0, group)
     os.chmod(target, 0o750)
     _stage(target, "audit", records.audit, group)
@@ -303,11 +358,7 @@ def review(permit: service.Permit, group: int) -> None:
         _stage(target, f"{i}.kernel", kernel, group)
         _stage(target, f"{i}.afp", afp, group)
     _stage(target, "report", records.report, group)
-    directory = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+    _sync_directory(target)
     service.accept_review(
         permit, report_sha256=hashlib.sha256(records.report).hexdigest(), group=group
     )

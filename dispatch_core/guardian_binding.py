@@ -13,6 +13,7 @@ from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Protocol
 
 from verified_tooling.git_support.candidate import approved_history
 from verified_tooling.git_support.proof_job import Policy
@@ -22,6 +23,14 @@ from verified_tooling.process import guardian_service as service
 
 from . import lease_guard, routing, workloads
 from .fields import fields
+
+TOTAL_NS = 680_000_000_000
+EXECUTION_NS = TOTAL_NS - 30_000_000_000
+
+
+class Renewal(Protocol):
+    def __call__(self, *, retired: bool = False) -> service.Permit: ...
+
 
 _PYTHON = Path("/opt/dispatch-guardian/venv/bin/python")
 _LAUNCH = service.STATE / "nc/proof/launch"
@@ -289,7 +298,7 @@ class Admission:
     started_ns: int
 
     @contextmanager
-    def bind(self, conn: socket.socket) -> Generator[Callable[[], service.Permit]]:
+    def bind(self, conn: socket.socket) -> Generator[Renewal]:
         """Before VT serve, peek the request and publish. Refresh outside the reaper."""
         request = self.policy.request(self.offer, self.scratch)
         digest = routing.digest(request)
@@ -324,7 +333,7 @@ class Admission:
             state, initial = lease_guard.request_deadline(self.config, self.offer)
             if state != "active":
                 raise lease_guard.LeaseLost("inactive initial guardian lease")
-            initial = min(initial, self.started_ns + 680_000_000_000)
+            initial = min(initial, self.started_ns + EXECUTION_NS)
             provisional = replace(item, deadline_ns=initial)
             provisional.check(pid, self.launcher.ticks, packet, self.launcher.boot)
             service.verify_seal(provisional)
@@ -332,11 +341,12 @@ class Admission:
                 raise lease_guard.LeaseLost("guardian lease elapsed during seal check")
             stopped = False
 
-            def advance() -> service.Permit:
+            def advance(retired: bool) -> service.Permit:
                 nonlocal item, stopped
                 stopped = True
                 state, deadline = lease_guard.request_deadline(self.config, self.offer)
-                deadline = min(deadline, self.started_ns + 680_000_000_000)
+                budget = TOTAL_NS if retired else EXECUTION_NS
+                deadline = min(deadline, self.started_ns + budget)
                 if state != "active" or (
                     item.deadline_ns and time.monotonic_ns() >= item.deadline_ns
                 ):
@@ -366,11 +376,11 @@ class Admission:
                 if item.deadline_ns:
                     service.revoke_authorized(item)
 
-            def refresh() -> service.Permit:
+            def refresh(*, retired: bool = False) -> service.Permit:
                 if stopped:
                     raise lease_guard.LeaseLost("closed admission")
                 try:
-                    return advance()
+                    return advance(retired)
                 except BaseException:
                     invalidate()
                     raise
@@ -447,11 +457,11 @@ def serve_controller(
         state, until = lease_guard.request_deadline(admission.config, offer)
         now = time.monotonic_ns()
         if state != "active" or not 0 < admission.started_ns <= now < min(
-            until, admission.started_ns + 680_000_000_000
+            until, admission.started_ns + EXECUTION_NS
         ):
             raise lease_guard.LeaseLost("expired before launcher release")
         launcher.check(launcher.pid, launcher.fd)
-        limit = min(until, admission.started_ns + 680_000_000_000)
+        limit = min(until, admission.started_ns + EXECUTION_NS)
         verify_launch_image(launcher.pid, admission.policy, deadline_ns=limit)
         launcher.check(launcher.pid, launcher.fd)
         state, renewed = lease_guard.request_deadline(admission.config, offer)

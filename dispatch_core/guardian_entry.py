@@ -12,7 +12,6 @@ import socket
 import stat
 import sys
 import time
-from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import fields as attributes
 from pathlib import Path
@@ -31,7 +30,16 @@ ENV = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent"}
 SET_PRIV = Path("/usr/bin/setpriv")
 
 
-def _host() -> tuple[int, int, int, int]:
+def execution_until(started_ns: int) -> int:
+    """Stage and execute within the original budget, reserving retirement and review."""
+    now = time.monotonic_ns()
+    cutoff = started_ns + bridge.EXECUTION_NS
+    if type(started_ns) is not int or not 0 < started_ns <= now < cutoff:
+        raise TimeoutError("guardian review reserve reached")
+    return cutoff
+
+
+def host_policy() -> tuple[int, int, int, int]:
     if (
         sys.platform != "linux"
         or platform.machine() != "x86_64"
@@ -46,7 +54,7 @@ def _host() -> tuple[int, int, int, int]:
     return control, uid, gid, pids
 
 
-def _authority(source: str) -> bridge.Approval:
+def source_policy(source: str) -> bridge.Approval:
     if not re.fullmatch("[a-f0-9]{40}", source):
         raise ValueError("bad approval selector")
     path = ETC / "approvals" / (source + ".json")
@@ -86,7 +94,7 @@ def parse_admission(raw: bytes) -> tuple[routing.Offer, Path, int, str]:
         offer.claim_gen <= 0
         or not re.fullmatch("[a-f0-9]{64}", data["snapshot"])
         or type(start) is not int
-        or not 0 < start <= time.monotonic_ns() < start + 680_000_000_000
+        or not 0 < start <= time.monotonic_ns() < start + bridge.EXECUTION_NS
         or scratch != service.STATE / "clients" / f"{offer.task}-{offer.claim_gen}"
     ):
         raise ValueError("unbound or expired admission")
@@ -95,7 +103,7 @@ def parse_admission(raw: bytes) -> tuple[routing.Offer, Path, int, str]:
 
 def _serve(fd: int) -> int:
     """Run the VT subreaper with no other children or renewal threads."""
-    control, uid, gid, pids = _host()
+    control, uid, gid, pids = host_policy()
     if fd < 3:
         raise PermissionError("missing inherited guardian socket")
     with socket.socket(fileno=fd) as conn:
@@ -111,19 +119,27 @@ def _serve(fd: int) -> int:
 def supervise_isolated(
     conn: socket.socket,
     admission: bridge.Admission,
-    refresh: Callable[[], service.Permit],
+    refresh: bridge.Renewal,
 ) -> int:
     from .guardian_review import review
 
-    next_check = time.monotonic_ns() + 10_000_000_000
+    next_check = 0
+    last: service.Permit | None = None
     failure: Exception | None = None
 
     def tick() -> None:
-        nonlocal next_check, failure
+        nonlocal next_check, failure, last
         now = time.monotonic_ns()
+        if failure is None and now >= end:
+            if last is None:
+                raise TimeoutError("no remaining execution budget")
+            service.revoke_authorized(last)
+            failure = TimeoutError("guardian review reserve reached")
+            return
         if failure is None and now >= next_check:
             try:
                 item = refresh()
+                last = item
                 next_check = min(now + 10_000_000_000, (now + item.deadline_ns) // 2)
             except Exception as error:
                 # refresh fences the generation. Allow the separate supervisor
@@ -131,7 +147,7 @@ def supervise_isolated(
                 failure = error
 
     fd = conn.fileno()
-    end = admission.started_ns + 680_000_000_000
+    end = execution_until(admission.started_ns)
     remaining = (end - time.monotonic_ns()) / 1e9
     if remaining <= 0:
         raise lease_guard.LeaseLost("no remaining supervision budget")
@@ -155,7 +171,8 @@ def supervise_isolated(
         raise failure
     if status:
         raise RuntimeError("isolated supervisor did not retire successfully")
-    permit = refresh()
+    execution_until(admission.started_ns)
+    permit = refresh(retired=True)
     review(permit, pwd.getpwuid(admission.control_uid).pw_gid)
     return 0
 
@@ -179,12 +196,12 @@ def _await_image(launcher: bridge.Launcher, limit: int) -> None:
 
 
 def run(raw: bytes) -> int:
-    control, _, _, _ = _host()
+    control, _, _, _ = host_policy()
     offer, scratch, start, snapshot = parse_admission(raw)
     from .guardian_review import require_scope
 
     source = json.loads(offer.parameters)["source"]
-    policy = _authority(source)
+    policy = source_policy(source)
     config = ETC / "transport.json"
     service.trusted(config, False)
     service.trusted(scratch.parent)
@@ -196,8 +213,8 @@ def run(raw: bytes) -> int:
     state, until = lease_guard.request_deadline(config, offer)
     if state != "active":
         raise lease_guard.LeaseLost("inactive launcher")
-    limit = min(until, start + 680_000_000_000)
-    _verify_client(policy, limit)
+    limit = min(until, execution_until(start))
+    verify_client(policy, limit)
     gid = pwd.getpwuid(control).pw_gid
     if gid <= 0 or scratch.stat().st_uid != control:
         raise PermissionError("unsafe controller identity")
@@ -241,11 +258,11 @@ def run(raw: bytes) -> int:
             cwd=Path("/"),
             stdin=reader,
             on_spawn=bridge.capture_spawn(stack, offer, register),
-            timeout=(start + 680_000_000_000 - time.monotonic_ns()) / 1e9,
+            timeout=(start + bridge.TOTAL_NS - time.monotonic_ns()) / 1e9,
         )
 
 
-def _verify_client(policy: bridge.Approval, limit: int) -> None:
+def verify_client(policy: bridge.Approval, limit: int) -> None:
     for path, digest in ((CLIENT, policy.adapter), (PYTHON, policy.interpreter)):
         service.trusted(path, False)
         if routing.digest(path.read_bytes()) != digest:
@@ -259,7 +276,7 @@ def _verify_client(policy: bridge.Approval, limit: int) -> None:
 
 
 def main() -> int:
-    _host()
+    host_policy()
     if (
         not sys.flags.isolated
         or not sys.dont_write_bytecode

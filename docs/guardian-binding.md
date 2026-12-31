@@ -128,3 +128,48 @@ message directly to the controller.
    and native capture producers are independently qualified. Run the
    isolation trials above before enabling real jobs. Retain all uncertain
    fences for supported recovery.
+
+### Admission and protected capture handoff
+
+Use `dispatch_core.guardian_admission.admit(offer, started_ns=...)` only
+from the trusted Linux reservation owner, using the original local monotonic
+start. The caller must retain the reservation and the original boot identity.
+The ordinary poller must never invoke a privileged executable. The entry
+point takes no user command, image path or time extension.
+
+Before admission the host authority needs the following inputs.
+
+* Independently verify the source-only bundle, ancestry, exact tree and
+  initialized tooling revision outside the privileged process. Export a
+  fresh, ordinary file tree into the protected slot at `input/checkout`.
+  Install a private `/etc/dispatch-guardian/exports/<source>` JSON object
+  with exactly `source`, `tree`, `pin`, `base`, `bundle` (SHA-256) and
+  `checkout_sha256` (VT guardian_seal.measure over the independently
+  approved export). Never derive authority from a worker-supplied digest.
+  No Git operation runs as root. Keep the 36 existing parent heaps separate
+  and read-only, selecting only compatible heaps for the sealed image.
+* Prepare a fresh empty controller directory with mode 0700 under
+  `clients/<task>-<generation>`. Keep the root-owned input directory
+  readable inside the sandbox. The controller checks the protected scope,
+  measures the export, creates the request exclusively and seals the pair.
+  It checks the authenticated reservation again before opening the one-shot
+  pipe. Any partial state requires reconciliation before another attempt.
+* Inside the sealed image the fixed entry must map the logical checkout
+  and proof paths in the request to `/input/checkout` and `/work`. Never
+  expose host paths or the authority configuration to ML. Stage and run
+  within 650 seconds from the original start, including seal checks. Only
+  after successful supervisor retirement can review use the final 30 seconds
+  of the 680-second budget. A shorter authenticated deadline takes precedence.
+* The independent native verifier must obtain the actual graph bytes,
+  kernel and AFP captures, theory identities, findings and exit statuses
+  from protected observations. Call `guardian_review.publish_native` with
+  the current permit, VT Observation, dependency bytes and ordered pairs of
+  kernel and AFP bytes. It validates the independent scope and capture hashes,
+  writes evidence once and records the observation document last. It never
+  creates an acceptance marker. Review requires this publication to be
+  complete when the supervisor returns. Retain interrupted publications.
+  Only VT accept_review can grant credit after checking the retirement fence.
+
+These interfaces do not install the export authority or acquire native
+observations. Keep execution disabled until both producers are independently
+qualified and the operator approves the host provisioning and isolation trials.

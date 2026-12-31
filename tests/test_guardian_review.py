@@ -4,11 +4,14 @@
 import hashlib
 import os
 import tempfile
+import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 from dispatch_core import guardian_review as review
+from verified_tooling.git_support import guardian_observer as observer
 from verified_tooling.git_support.source_revision import wire
 from verified_tooling.process import guardian_service as service
 
@@ -38,8 +41,19 @@ class GuardianReviewTests(unittest.TestCase):
             }
         )
         self.permit = service.Permit(
-            "a" * 64, 1, "boot", 123, 456, digest(self.request), 999, "b" * 64, "c" * 64
+            "a" * 64,
+            1,
+            "boot",
+            123,
+            456,
+            digest(self.request),
+            time.monotonic_ns() + 10**10,
+            "b" * 64,
+            "c" * 64,
         )
+        (self.root / "boot").write_text("boot")
+        (self.root / "observations").mkdir()
+        self.enterContext(patch.object(service, "BOOT", self.root / "boot"))
         self.deps, self.kernel, self.afp = b"deps", b"kernel", b"afp"
         self.scope: dict[str, object] = {
             "source": "1" * 40,
@@ -131,4 +145,75 @@ class GuardianReviewTests(unittest.TestCase):
         self.afp = b"altered"
         with self.assertRaises(ValueError):
             review.review(self.permit, 42)
+        self.accept.assert_not_called()
+
+    def native(self) -> observer.Observation:
+        p = self.permit
+        row = observer.SessionObservation(
+            "One",
+            ("One.A",),
+            ("One.A",),
+            0,
+            0,
+            0,
+            digest(self.kernel),
+            digest(self.afp),
+        )
+        return observer.Observation(
+            p.request,
+            p.task,
+            p.generation,
+            p.runtime,
+            p.snapshot,
+            digest(self.deps),
+            0,
+            (row,),
+        )
+
+    def test_native_publish_once_without_accepting(self) -> None:
+        target = self.root / "observations" / self.permit.request
+
+        def publish() -> None:
+            review.publish_native(
+                self.permit, self.native(), self.deps, iter([(self.kernel, self.afp)])
+            )
+
+        publish()
+        with self.assertRaises(FileExistsError):
+            publish()
+        self.assertEqual(
+            (target / "observation.json").read_bytes(), wire(self.observation)
+        )
+        self.assertEqual((target / "0.kernel").read_bytes(), self.kernel)
+        self.assertEqual((target / "0.afp").read_bytes(), self.afp)
+        self.accept.assert_not_called()
+
+    def test_native_bad_generation_and_corrupt_capture_do_not_commit(self) -> None:
+        target = self.root / "observations" / self.permit.request
+        with self.assertRaises(ValueError):
+            review.publish_native(
+                self.permit, replace(self.native(), generation=2), self.deps, iter([])
+            )
+        self.assertFalse(target.exists())
+        with self.assertRaisesRegex(ValueError, "invalid native capture"):
+            review.publish_native(
+                self.permit, self.native(), self.deps, iter([(self.kernel, b"wrong")])
+            )
+        self.assertFalse((target / "observation.json").exists())
+        self.accept.assert_not_called()
+
+    def test_revoked_before_native_commit_holds_raw_evidence(self) -> None:
+        target = self.root / "observations" / self.permit.request
+        with patch.object(
+            service, "permit", side_effect=[self.permit, PermissionError("revoked")]
+        ):
+            with self.assertRaisesRegex(PermissionError, "revoked"):
+                review.publish_native(
+                    self.permit,
+                    self.native(),
+                    self.deps,
+                    iter([(self.kernel, self.afp)]),
+                )
+        self.assertEqual((target / "dependencies").read_bytes(), self.deps)
+        self.assertFalse((target / "observation.json").exists())
         self.accept.assert_not_called()

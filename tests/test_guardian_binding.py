@@ -260,7 +260,7 @@ class BindingTests(unittest.TestCase):
         self.lease.return_value = ("active", self.now + 900 * 10**9)
         with a.bind(self.server) as renew:
             self.assertEqual(
-                self.publish.call_args.args[0].deadline_ns, self.now + 680 * 10**9
+                self.publish.call_args.args[0].deadline_ns, self.now + 650 * 10**9
             )
             self.lease.side_effect = TimeoutError
             with self.assertRaises(TimeoutError):
@@ -547,3 +547,11 @@ class BindingTests(unittest.TestCase):
             ):
                 with self.assertRaises(ValueError):
                     read(spec | amendment, identity)
+
+    def test_execution_cannot_spend_the_retirement_reserve(self) -> None:
+        a = self.admission()
+        self.send(a)
+        self.lease.return_value = ("active", self.now + 900 * 10**9)
+        with a.bind(self.server) as refresh:
+            self.assertEqual(refresh().deadline_ns, self.now + 650 * 10**9)
+            self.assertEqual(refresh(retired=True).deadline_ns, self.now + 680 * 10**9)
