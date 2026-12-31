@@ -58,7 +58,7 @@ def _read(path: Path, limit: int) -> bytes:
 def _document(path: Path) -> dict[str, object]:
     raw = _read(path, DOCUMENT_LIMIT)
     value: object = json.loads(raw)
-    if not isinstance(value, dict) or wire(value) != raw:
+    if not isinstance(value, dict) or wire(cast(dict[str, object], value)) != raw:
         raise ValueError("noncanonical protected document")
     return cast(dict[str, object], value)
 
@@ -69,7 +69,9 @@ def _keys(value: dict[str, object], names: set[str]) -> None:
 
 
 def _strings(value: object) -> tuple[str, ...]:
-    if not isinstance(value, list) or any(type(x) is not str for x in value):
+    if not isinstance(value, list) or any(
+        type(x) is not str for x in cast(list[object], value)
+    ):
         raise ValueError("invalid protected names")
     return tuple(cast(list[str], value))
 
@@ -77,7 +79,7 @@ def _strings(value: object) -> tuple[str, ...]:
 def _capture(raw: object) -> tuple[observer.SessionObservation, ...]:
     if not isinstance(raw, list):
         raise TypeError("invalid observed sessions")
-    sessions = []
+    sessions: list[observer.SessionObservation] = []
     for item in cast(list[object], raw):
         if not isinstance(item, dict):
             raise TypeError("invalid session observation")
@@ -127,11 +129,14 @@ def _stage(folder: Path, name: str, raw: bytes, group: int) -> None:
 
 def _scope(
     request: bytes,
-) -> tuple[dict[str, object], tuple[observer.SessionScope, ...]]:
+) -> tuple[str, tuple[observer.SessionScope, ...]]:
     if not 0 < len(request) <= DOCUMENT_LIMIT:
         raise ValueError("invalid guardian request size")
     identity: object = json.loads(request)
-    if not isinstance(identity, dict) or wire(identity) != request:
+    if (
+        not isinstance(identity, dict)
+        or wire(cast(dict[str, object], identity)) != request
+    ):
         raise ValueError("noncanonical guardian request")
     identity = cast(dict[str, object], identity)
     _keys(
@@ -175,10 +180,18 @@ def _scope(
         or dependency == "0" * 64
     ):
         raise ValueError("invalid dependency authority")
-    sessions_raw = scope["sessions"]
-    if not isinstance(sessions_raw, list) or not 0 < len(sessions_raw) <= 64:
+    return dependency, _sessions(scope["sessions"], identity["sessions"])
+
+
+def _sessions(
+    sessions_raw: object, expected: object
+) -> tuple[observer.SessionScope, ...]:
+    if (
+        not isinstance(sessions_raw, list)
+        or not 0 < len(cast(list[object], sessions_raw)) <= 64
+    ):
         raise TypeError("invalid session scope")
-    sessions = []
+    sessions: list[observer.SessionScope] = []
     for item in cast(list[object], sessions_raw):
         if not isinstance(item, dict):
             raise TypeError("invalid session scope")
@@ -199,12 +212,12 @@ def _scope(
         sessions.append(observer.SessionScope(name, theories))
     names = [session.name for session in sessions]
     if (
-        identity["sessions"] != names
+        expected != names
         or len(set(names)) != len(names)
         or sum(len(s.theories) for s in sessions) > 8192
     ):
         raise ValueError("session scope mismatch")
-    return scope, tuple(sessions)
+    return tuple(sessions)
 
 
 def require_scope(request: bytes) -> None:
@@ -221,7 +234,7 @@ def review(permit: service.Permit, group: int) -> None:
     request = _read(service.SLOT / "input/request", DOCUMENT_LIMIT)
     if hashlib.sha256(request).hexdigest() != permit.request:
         raise ValueError("request digest mismatch")
-    scope, sessions = _scope(request)
+    dependency, sessions = _scope(request)
     folder = service.STATE / "observations" / permit.request
     service.trusted(folder)
     raw = _document(folder / "observation.json")
@@ -251,7 +264,7 @@ def review(permit: service.Permit, group: int) -> None:
     )
     if (
         hashlib.sha256(_read(folder / "dependencies", CAPTURE_LIMIT)).hexdigest()
-        != scope["dependencies_sha256"]
+        != dependency
     ):
         raise ValueError("dependency capture mismatch")
     for i, row in enumerate(observations):
@@ -270,7 +283,7 @@ def review(permit: service.Permit, group: int) -> None:
         permit.generation,
         permit.runtime,
         permit.snapshot,
-        scope["dependencies_sha256"],
+        dependency,
         sessions,
     )
     records = observer.observe(authority, captured)

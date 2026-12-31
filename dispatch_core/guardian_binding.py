@@ -392,9 +392,8 @@ class Admission:
         uid: int,
         gid: int,
         pids: int,
-        renewals: Callable[
-            [Callable[[], service.Permit]], AbstractContextManager[None]
-        ],
+        renewals: Callable[[Callable[[], service.Permit]], AbstractContextManager[None]]
+        | None,
     ) -> int:
         """Run VT on the same authenticated socket under the controller's lease loop."""
 
@@ -404,6 +403,10 @@ class Admission:
         status = -1
         try:
             with self.bind(conn) as refresh:
+                if renewals is None:
+                    from .guardian_entry import supervise_isolated
+
+                    return supervise_isolated(conn, self, refresh)
                 with renewals(refresh):
                     status = service.serve(conn, self.control_uid, uid, gid, pids)
                 if status != 0:
@@ -418,7 +421,8 @@ class Admission:
 def serve_controller(
     admission: Admission,
     release_launcher: Callable[[], None],
-    renewals: Callable[[Callable[[], service.Permit]], AbstractContextManager[None]],
+    renewals: Callable[[Callable[[], service.Permit]], AbstractContextManager[None]]
+    | None = None,
 ) -> None:
     """One trusted, pre-pinned claim. VT owns preflight, socket and supervision."""
 
