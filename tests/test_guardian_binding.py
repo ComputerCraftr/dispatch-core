@@ -16,7 +16,7 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 if TYPE_CHECKING or sys.platform == "linux":
     from dispatch_core import guardian_binding as bridge
@@ -25,6 +25,10 @@ if TYPE_CHECKING or sys.platform == "linux":
     from verified_tooling.process import guardian_seal
     from verified_tooling.process import guardian_service as service
     from verified_tooling.process.process_group import run_group
+
+
+def no_renewal(_: object) -> nullcontext[None]:
+    return nullcontext()
 
 
 def ready_only(handler: object, *, ready: Callable[[int], None]) -> None:
@@ -307,7 +311,7 @@ class BindingTests(unittest.TestCase):
         a = self.admission()
         packet = self.send(a)
         with patch.object(service, "serve", return_value=11) as serve:
-            result = a.serve_bound(self.server, 222, 222, 64, lambda _: nullcontext())
+            result = a.serve_bound(self.server, 222, 222, 64, no_renewal)
         self.assertEqual(result, 11)
         self.revoke.assert_called_once_with(self.publish.call_args.args[0])
         self.assertEqual(self.server.recv(65), packet)
@@ -322,7 +326,7 @@ class BindingTests(unittest.TestCase):
             patch.object(service, "verify_seal") as seal,
         ):
             with self.assertRaises(lease_guard.LeaseLost):
-                a.serve_bound(self.server, 222, 222, 64, lambda _: nullcontext())
+                a.serve_bound(self.server, 222, 222, 64, no_renewal)
         seal.assert_not_called()
         serve.assert_not_called()
         self.publish.assert_not_called()
@@ -375,7 +379,7 @@ class BindingTests(unittest.TestCase):
             ),
             self.assertRaises(PermissionError),
         ):
-            bridge.serve_controller(a, lambda: None, lambda _: nullcontext())
+            bridge.serve_controller(a, Mock(), no_renewal)
         self.publish.assert_not_called()
         with (
             patch.object(
@@ -385,7 +389,7 @@ class BindingTests(unittest.TestCase):
             ),
             patch.object(service, "serve", return_value=0) as serve,
         ):
-            bridge.serve_controller(a, lambda: None, lambda _: nullcontext())
+            bridge.serve_controller(a, Mock(), no_renewal)
         serve.assert_called_once_with(self.server, os.getuid(), 222, 222, 64)
         self.revoke.assert_not_called()
 
@@ -396,7 +400,7 @@ class BindingTests(unittest.TestCase):
             patch.object(service, "serve", side_effect=TimeoutError),
             self.assertRaises(TimeoutError),
         ):
-            a.serve_bound(self.server, 222, 222, 64, lambda _: nullcontext())
+            a.serve_bound(self.server, 222, 222, 64, no_renewal)
         self.revoke.assert_called_once_with(self.publish.call_args.args[0])
 
     def test_lost_lease_revokes_before_return(self) -> None:
@@ -425,33 +429,27 @@ class BindingTests(unittest.TestCase):
 
     def test_prelaunch_gate_requires_live_identity_and_lease(self) -> None:
         a = self.admission()
-        releases: list[int] = []
-
-        def release() -> None:
-            releases.append(1)
+        release = Mock()
 
         with patch.object(service, "service", side_effect=ready_only):
             with self.assertRaises(PermissionError):
                 bridge.serve_controller(
                     replace(a, launcher=replace(a.launcher, generation=6)),
                     release,
-                    lambda _: nullcontext(),
+                    no_renewal,
                 )
             self.lease.return_value = ("expired", 0)
             with self.assertRaises(lease_guard.LeaseLost):
-                bridge.serve_controller(a, release, lambda _: nullcontext())
-            self.assertFalse(releases)
+                bridge.serve_controller(a, release, no_renewal)
+            release.assert_not_called()
             self.lease.return_value = ("active", self.now + 10**10)
-            bridge.serve_controller(a, release, lambda _: nullcontext())
-            self.assertEqual(releases, [1])
+            bridge.serve_controller(a, release, no_renewal)
+            release.assert_called_once_with()
         self.publish.assert_not_called()
 
     def test_gate_holds_changed_image_source_or_lease(self) -> None:
         a = self.admission()
-        releases: list[int] = []
-
-        def release() -> None:
-            releases.append(1)
+        release = Mock()
 
         with patch.object(service, "service", side_effect=ready_only):
             for policy in (
@@ -460,16 +458,16 @@ class BindingTests(unittest.TestCase):
             ):
                 with self.assertRaises(ValueError):
                     bridge.serve_controller(
-                        replace(a, policy=policy), release, lambda _: nullcontext()
+                        replace(a, policy=policy), release, no_renewal
                     )
             self.image.side_effect = PermissionError("unapproved launcher")
             with self.assertRaises(PermissionError):
-                bridge.serve_controller(a, release, lambda _: nullcontext())
+                bridge.serve_controller(a, release, no_renewal)
             self.image.side_effect = None
             self.lease.side_effect = [("active", self.now + 10**10), ("expired", 0)]
             with self.assertRaises(lease_guard.LeaseLost):
-                bridge.serve_controller(a, release, lambda _: nullcontext())
-        self.assertFalse(releases)
+                bridge.serve_controller(a, release, no_renewal)
+        release.assert_not_called()
         self.publish.assert_not_called()
 
     def test_local_policy_requires_exact_objects_and_exclusive_proof_profile(
