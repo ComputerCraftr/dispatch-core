@@ -288,7 +288,7 @@ def _blockers(
 
 def advanced(db: sqlite3.Connection, notice: notifications.Notification) -> bool:
     """Require a committed routed outcome in the acknowledgement transaction."""
-    row = db.execute(
+    row: tuple[str, str | None, object] | None = db.execute(
         """SELECT w.phase, r.outcome, p.payload FROM work w
         JOIN routes r ON r.task=w.id AND r.ticket=w.generation
         JOIN receipts p ON p.task=w.id AND p.generation=w.generation
