@@ -265,7 +265,7 @@ class GuardianReviewTests(unittest.TestCase):
         capture = bridge.Capture(self.permit, peer, self.authenticate, os.getuid())
         database = self.root / "slot/native" / (self.permit.task + "-1") / "One.db"
         peer.arm.assert_called_once_with(
-            ("fixed",), capture.session_setup, capture.seal
+            ("fixed",), capture.session_setup, capture.seal, ("One",), self.authenticate
         )
         source = self.root / "export"
         raw = b"private record"

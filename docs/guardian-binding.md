@@ -211,13 +211,42 @@ Before admission the host authority needs the following inputs.
    mode 0660. Keep all broker keys, environment and descriptors out of
    both sandboxes. Use the exact PATH, HOME and TMPDIR in the command.
 3. The fixed VT launch gate currently drops to one UID before invoking
-   the ML sandbox. An approved paired launch gate and native channel
-   provider are still required. They must pin the verifier independently
+   the ML sandbox. The paired launch gate and JVM endpoint are still
+   required. They must pin the verifier independently
    at spawn, place both siblings before either runs, close inherited
    descriptors and separate the ML protocol from the observer channel.
    Do not substitute an unsupervised JVM, a second claim, or a stock JVM
    that launches ML under its own credentials. Keep the installed entry
    disabled until operator approval and the following trials.
+
+### Controller side of the native channel
+
+The controller uses `guardian_channel.Verifier(register, connected)`.
+The trusted launcher must register the fixed sandbox command locally and
+return an already connected Unix sequenced-packet socket or `None` without
+blocking. The launcher owns the socket and independently pinned JVM pidfd.
+The controller never accepts an executable, PID, path or lease from a packet.
+The installed command has no paired launcher and remains disabled.
+
+Each verifier packet is canonical Dispatch JSON with exactly `binding`,
+`kind` and `body`, at most 128 KiB including encoding. Replies are arrays
+of binding, kind and value. Every packet requires kernel credentials
+matching the authenticated peer. Only a target carries a descriptor.
+The existing controller tick drives the exchange within the current lease.
+
+1. Wait for `begin` with the request digest. Echo its fresh execution
+   binding throughout. Send `setup` with each live session name and wait
+   for `started` before continuing that callback.
+2. After all setups, send `graph` with the exact native graph string and
+   integer `exit`. Send one `target` per enrolled session in order with
+   `name`, `uuid`, native `packet` string, `sha256` and the checkpointed
+   database descriptor. An oversized capture remains unqualified.
+3. For every `read` reply, use the attached read-only protected descriptor
+   and the supplied session and challenge. Respond with `uuid` containing
+   `name`, `challenge` and the actual Store `uuid`. A cached or unsolicited
+   reply cannot satisfy the fresh challenge. Wait for `sealed` before exiting.
+   This acknowledges the handoff only. Credit requires exact forest retirement
+   and independent review.
 
 ### Required isolation trials before activation
 

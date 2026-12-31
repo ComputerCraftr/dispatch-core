@@ -146,6 +146,12 @@ def supervise_isolated(
                 # refresh fences the generation. Allow the separate supervisor
                 # to observe revocation and retire its own forest before failing.
                 failure = error
+        if failure is None and last is not None:
+            try:
+                peer.verifier.poll(last)
+            except Exception as error:
+                service.revoke_authorized(last)
+                failure = error
 
     fd = conn.fileno()
     end = execution_until(admission.started_ns)

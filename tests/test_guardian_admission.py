@@ -246,3 +246,33 @@ class AdmissionTests(unittest.TestCase):
             capture.return_value.publish.assert_called_once_with(permit)
             refresh.assert_called_with(retired=True)
             review.assert_not_called()
+
+    def test_bad_native_packet_revokes_before_review(self) -> None:
+        permit = Mock(deadline_ns=self.start + guardian_binding.EXECUTION_NS)
+        peer = Mock(uid=1234)
+        peer.verifier.poll.side_effect = PermissionError("unbound native packet")
+        current = Mock(started_ns=self.start, control_uid=os.getuid(), verifier=peer)
+
+        def supervise(
+            _argv: list[str], *, check: Callable[[], None], **kwargs: object
+        ) -> int:
+            check()
+            check()
+            return 0
+
+        with (
+            socket.socket() as channel,
+            patch.object(
+                entry, "host_policy", return_value=(os.getuid(), 222, 222, 64)
+            ),
+            patch.object(entry, "Capture") as capture,
+            patch.object(entry, "run_group", side_effect=supervise),
+            patch.object(service, "revoke_authorized") as revoke,
+            patch.object(guardian_review, "review") as review,
+        ):
+            with self.assertRaisesRegex(PermissionError, "unbound native packet"):
+                entry.supervise_isolated(channel, current, Mock(return_value=permit))
+            revoke.assert_called_once_with(permit)
+            peer.verifier.poll.assert_called_once_with(permit)
+            capture.return_value.publish.assert_not_called()
+            review.assert_not_called()

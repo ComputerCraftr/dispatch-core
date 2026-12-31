@@ -4,15 +4,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
-from socket import socket
-from typing import Protocol
+from dataclasses import replace
 
 from verified_tooling.git_support import guardian_native
 from verified_tooling.process import guardian_service as service
 from verified_tooling.process.guardian_build import Target
 
 from . import guardian_database, guardian_isolation, guardian_review
+from .guardian_channel import NativeResult as NativeResult
+from .guardian_channel import Verifier as Verifier
 
 # Reviewed Isabelle2026 096842708b28 preflight, never selected by the job.
 MANDATORY = (
@@ -24,29 +24,6 @@ MANDATORY = (
     "smt_oracle",
     "unfinished_proof",
 )
-
-
-@dataclass(frozen=True)
-class NativeResult:
-    graph: bytes
-    dependency_exit: int
-    targets: tuple[tuple[str, bytes], ...]
-
-
-class Verifier(Protocol):
-    """Trusted controller object only. No deserialization or job-facing endpoint."""
-
-    @property
-    def channel(self) -> socket: ...
-    def arm(
-        self,
-        command: tuple[str, ...],
-        setup: Callable[[str], None],
-        seal: Callable[[], None],
-    ) -> None: ...
-    def database(self, name: str) -> tuple[int, str]: ...
-    def result(self) -> NativeResult: ...
-    def read_build_uuid(self, database: int, name: str) -> str: ...
 
 
 class Capture:
@@ -79,6 +56,8 @@ class Capture:
             guardian_isolation.verifier_command(verifier_uid),
             self.session_setup,
             self.seal,
+            tuple(self.targets),
+            authenticate,
         )
 
     def live(self) -> service.Permit:
