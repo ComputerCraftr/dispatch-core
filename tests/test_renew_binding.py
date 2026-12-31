@@ -119,6 +119,29 @@ class RenewalTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 verify_renewal(self.old, policy, self.report, "a" * 64)
 
+    def test_broker_only_upgrade_preserves_the_entire_contract(self) -> None:
+        contract = {k: v for k, v in self.old.items() if k != "executor"}
+        contract["revision"] += 1
+        policy = self.policy | dict(
+            previous_release="8" * 64, package=self.old_package, contract=contract
+        )
+        report = self.report | dict(package=self.old_package)
+        peer = report["peer"]
+        self.assertEqual(
+            verify_renewal(self.old, policy, report, peer), self.old | {"revision": 3}
+        )
+        for field, value in (
+            ("previous_release", report["release"]),
+            ("previous_release", "invalid"),
+            ("contract", self.policy["contract"]),
+            ("contract", contract | {"producer": "8" * 64}),
+            ("contract", contract | {"revision": 4}),
+        ):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verify_renewal(self.old, policy | {field: value}, report, peer)
+        with self.assertRaises(ValueError):
+            verify_renewal(self.old, policy, report | {"runtime": "1" * 64}, peer)
+
     def test_contract_and_template_refusals(self) -> None:
         for field, value in (
             ("lane", "other"),

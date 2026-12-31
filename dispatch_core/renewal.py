@@ -182,7 +182,11 @@ def _materialize(
 
 
 def _record(
-    journal: Path, peer: str, contract: dict[str, Any], report: dict[str, Any]
+    journal: Path,
+    peer: str,
+    contract: dict[str, Any],
+    report: dict[str, Any],
+    predecessor: tuple[int, str, str] | None,
 ) -> None:
     key = (peer, contract["lane"])
     row = (
@@ -198,6 +202,8 @@ def _record(
             "SELECT revision,binding,measurement FROM registrations WHERE peer=? AND lane=?",
             key,
         ).fetchone()
+        if predecessor is not None and old != row and old != predecessor:
+            raise ValueError("release predecessor measurement mismatch")
         if old and old != row and old[0] >= row[0]:
             raise ValueError("stale or conflicting registration")
         if old != row:
@@ -431,7 +437,17 @@ def _registered_response(
         raw = routing.encode(contract)
         if len(raw) > 8160:
             raise ValueError("oversized registration reply")
-        _record(journal, peer, contract, report)
+        predecessor = None
+        if "previous_release" in policy:
+            revision = previous["revision"]
+            if type(revision) is not int:
+                raise ValueError("invalid predecessor revision")
+            predecessor = (
+                revision,
+                workloads.fingerprint(previous),
+                workloads.fingerprint(report | {"release": policy["previous_release"]}),
+            )
+        _record(journal, peer, contract, report, predecessor)
         _pin(authority.with_suffix(".accepted"), routing.encode(fresh))
         _activate(Path(str(trusted["active"])), producer, fresh)
     return raw
@@ -451,10 +467,7 @@ def handler(
     derived = policy.get("schema") == "dispatch-derived-stage-v1"
     portable = policy.get("schema") == "dispatch-portable-enrollment-v1"
     if not legacy and not derived and not portable:
-        policy = fields(
-            policy,
-            {"peer", "previous_package", "package", "release", "templates", "contract"},
-        )
+        policy = workloads.renewal_fields(policy)
     if (not derived and peer != policy["peer"]) or policy[
         "release"
     ] != workloads.installed_digest("dispatch_core"):

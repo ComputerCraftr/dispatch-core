@@ -292,15 +292,20 @@ def portable_scope(previous: dict[str, Any], successor: dict[str, Any]) -> None:
         raise ValueError("portable module or anchor scope changed")
 
 
+def renewal_fields(policy: dict[str, Any]) -> dict[str, Any]:
+    keys = {"peer", "previous_package", "package", "release", "templates", "contract"}
+    if "previous_release" in policy:
+        keys.add("previous_release")
+    return fields(policy, keys)
+
+
 def verify_renewal(
     previous: dict[str, Any], policy: dict[str, Any], report: dict[str, Any], peer: str
 ) -> dict[str, Any]:
     """Verify a trusted fresh report against an explicitly preapproved renewal."""
     old = renewal_contract(previous, executor=True)
-    rules = fields(
-        policy,
-        {"peer", "previous_package", "package", "release", "templates", "contract"},
-    )
+    rules = renewal_fields(policy)
+    release_only = "previous_release" in rules
     measured = fields(report, {"peer", "release", "project", "runtime", "package"})
     new = renewal_contract(rules["contract"], executor=False)
     hashes = [
@@ -320,9 +325,19 @@ def verify_renewal(
         or peer != measured["peer"]
         or rules["release"] != measured["release"]
         or rules["package"] != measured["package"]
-        or rules["package"] == rules["previous_package"]
+        or release_only != (rules["package"] == rules["previous_package"])
     ):
         raise ValueError("renewal identity mismatch")
+    if release_only:
+        prior = rules["previous_release"]
+        if (
+            not isinstance(prior, str)
+            or not re.fullmatch("[0-9a-f]{64}", prior)
+            or prior == rules["release"]
+            or fingerprint(new | {"executor": old["executor"]})
+            != fingerprint(old | {"revision": old["revision"] + 1})
+        ):
+            raise ValueError("release-only renewal changed workload")
     if (
         any(
             old.get(k) != new.get(k)

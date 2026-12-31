@@ -290,6 +290,13 @@ executor templates and next contract without its executor digest. Compute
 release fingerprints independently from the approved wheels. Never promote
 values from a registration request into the approval policy.
 
+For a Dispatch-only upgrade, set `previous_release` to the previously
+authenticated Dispatch digest and keep both module digests identical. The
+new release must differ. Only the contract revision may advance, by one.
+The receiver verifies the previous peer, binding and measurement in the
+same transaction that records the new registration. A lost reply can be
+retried with the exact new measurement. Missing history fails closed.
+
 On the executor, enable that existing lane in the private poller configuration
 under `renew_lanes`. Keep its old target declaration intact during staging.
 On startup under the poller lock the new environment measures its own

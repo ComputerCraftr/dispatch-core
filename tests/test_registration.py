@@ -110,3 +110,54 @@ class RegistrationTests(unittest.TestCase):
             self.assertEqual(
                 setup.private_json(authority.with_suffix(".accepted")), fresh
             )
+
+            # The same peer now upgrades only the broker. Exercise the real
+            # challenge and journal, isolating the contract compiler above.
+            current = dict(lane="sample-v1", revision=2)
+            saved = dict(contract_sha256=workloads.fingerprint(current))
+            for path, data in ((active, saved), (previous, current), (producer, saved)):
+                setup.publish_file(path, routing.encode(data), 0o600)
+            update = root / "update.json"
+            new_release = "8" * 64
+            report["release"] = new_release
+
+            def upgrade(prior: str) -> None:
+                nonlocal serve
+                rule = policy | dict(
+                    previous_release=prior,
+                    release=new_release,
+                    previous_package=policy["package"],
+                )
+                setup.publish_file(
+                    update,
+                    routing.encode(
+                        dict(
+                            active=str(active),
+                            previous=str(previous),
+                            producer=str(producer),
+                            policy=rule,
+                        )
+                    ),
+                    0o600,
+                )
+                with patch.object(
+                    workloads, "installed_digest", return_value=new_release
+                ):
+                    serve = renewal.handler(journal, peer, key, "sample-v1", update)
+                serve(response())
+
+            with (
+                patch.object(
+                    workloads, "verify_renewal", return_value=current | {"revision": 3}
+                ),
+                patch.object(renewal, "_materialize", return_value=fresh),
+            ):
+                with self.assertRaisesRegex(ValueError, "predecessor measurement"):
+                    upgrade("0" * 64)
+                self.assertEqual(setup.private_json(active), saved)
+                upgrade(str(policy["release"]))
+                upgrade(str(policy["release"]))
+            with database.transaction(journal) as db:
+                self.assertEqual(
+                    db.execute("SELECT revision FROM registrations").fetchall(), [(3,)]
+                )
