@@ -373,3 +373,23 @@ Retry lost acknowledgements with the identical bundle. A successful return
 confirms durable review intake only. Extraction refuses an existing output
 path. Neither operation creates a ref, runs submitted code, updates a
 worktree, satisfies a test gate or authorizes publication.
+
+### Renewing a portable unittest profile
+
+For a drained portable installation retain the initial target and contract.
+Move its lane from the worker's first-use `portable_enrollments` map to
+`renew_lanes` once, before upgrading both wheels. Refresh its producer and
+executor using the same authenticated renewal path as other lanes. Do not
+leave the initial enrollment active against a replacement interpreter.
+
+For published source only, an authorized revision can extend a fixed unittest
+selection with `inventory_mode` set to `source-v2`, a trusted `tooling_origin`
+and an independent `approved_pin` upper bound. Preserve all existing selection
+fields. The original count and sorted ID digest seal the anchor inventory.
+The producer checks the candidate against that inventory, and the worker
+independently derives the exact set from its clean checkout. Collection and
+execution must cover that whole set exactly once without omissions or skips.
+The original tooling pin must precede or equal the source pin, which must
+precede or equal the upper bound on the authenticated main history.
+The receipt binds the new exact count and ID digest. This renewal cannot
+change module names, driver, dependency, budgets or source permissions.

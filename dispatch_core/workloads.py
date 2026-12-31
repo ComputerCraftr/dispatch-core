@@ -246,6 +246,50 @@ def _check_templates(
         raise ValueError("executor packages differ")
 
 
+def portable_scope(previous: dict[str, Any], successor: dict[str, Any]) -> None:
+    """An inventory renewal cannot add modules, alter budgets or replace a driver."""
+    if previous["capability"] != "portable-check-v1":
+        return
+    for key in (
+        "capability",
+        "lane",
+        "priority",
+        "exclusive",
+        "caps",
+        "source_mode",
+        "attachment",
+    ):
+        if previous.get(key) != successor.get(key):
+            raise ValueError("portable scope changed")
+    old = contract_inputs(previous["inputs"])
+    new = contract_inputs(successor["inputs"])
+    if old == new:
+        return
+    if (
+        previous.get("attachment") is not None
+        or old | {"selection": new["selection"]} != new
+    ):
+        raise ValueError("portable source policy changed")
+    from verified_tooling.git_support.portable_check import verify_selection
+
+    verify_selection(old["selection"], previous["caps"], False)
+    verify_selection(new["selection"], previous["caps"], False)
+    before = json.loads(old["selection"])
+    after = json.loads(new["selection"])
+    if (
+        before["driver"] != "unittest"
+        or "inventory_mode" in before
+        or after.get("inventory_mode") != "source-v2"
+        or before
+        != {
+            k: v
+            for k, v in after.items()
+            if k not in {"inventory_mode", "approved_pin", "tooling_origin"}
+        }
+    ):
+        raise ValueError("portable module or anchor scope changed")
+
+
 def verify_renewal(
     previous: dict[str, Any], policy: dict[str, Any], report: dict[str, Any], peer: str
 ) -> dict[str, Any]:
@@ -329,6 +373,7 @@ def verify_renewal(
 
     if identity(rules["previous_package"]) != old["executor"]:
         raise ValueError("previous executor mismatch")
+    portable_scope(old, new)
     return {**new, "executor": identity(rules["package"])}
 
 

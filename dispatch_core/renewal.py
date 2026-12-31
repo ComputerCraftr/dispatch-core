@@ -594,6 +594,7 @@ def renew(config: Path, lane: str) -> None:
         or old["anchor"] != new["anchor"]
     ):
         raise ValueError("wrong renewal authority")
+    workloads.portable_scope(previous, contract)
     targets[lane] = _materialize(local, contract, producer=False)
     if routing.encode(setup.private_json(worker)) != before:
         raise ValueError("worker settings changed")

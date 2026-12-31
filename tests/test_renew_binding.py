@@ -181,3 +181,57 @@ class InstalledDigestTests(unittest.TestCase):
                 (package / "link.py").symlink_to(outside)
                 with self.assertRaises(ValueError):
                     installed_digest("example")
+
+
+class PortableRenewalTests(unittest.TestCase):
+    def test_source_inventory_preserves_exact_approved_module_scope(self) -> None:
+        from dispatch_core import routing, workloads
+
+        caps = dict(cpu=1, memory=512, disk=512, timeout=30)
+        old = dict(
+            modules=["checks.test_source"],
+            driver="unittest",
+            python="3.14",
+            dependency="Example==1.0",
+            ids_sha256="a" * 64,
+            pin="b" * 40,
+            expected_count=1,
+            caps=caps,
+        )
+        declared = old | dict(
+            inventory_mode="source-v2",
+            approved_pin="c" * 40,
+            tooling_origin="https://github.com/example/tools.git",
+        )
+
+        def contract(options: object) -> dict[str, object]:
+            return dict(
+                capability="portable-check-v1",
+                lane="check-v1",
+                caps=caps,
+                priority=1,
+                exclusive=[],
+                inputs=dict(
+                    selection=routing.encode(options).decode(),
+                    origin="https://github.com/example/source.git",
+                    anchor="d" * 40,
+                ),
+            )
+
+        first, second = contract(old), contract(declared)
+        workloads.portable_scope(first, second)
+        workloads.portable_scope(second, second)
+        for change in (
+            dict(modules=["checks.other"]),
+            dict(pin="f" * 40),
+            dict(ids_sha256="e" * 64),
+            dict(expected_count=2),
+            dict(dependency="Example==2.0"),
+            dict(python="3.13"),
+        ):
+            with self.assertRaises(ValueError):
+                workloads.portable_scope(first, contract(declared | change))
+        with self.assertRaises(ValueError):
+            workloads.portable_scope(second, first)
+        with self.assertRaises(ValueError):
+            workloads.portable_scope(first, second | {"attachment": "sha256-bytes-v1"})
