@@ -90,11 +90,24 @@ transaction and must not reenter the journal.
 ## Private receipt and task intake
 
 Use `python3 -B -m dispatch_core.cli --config /absolute/private/intake.json receive`.
-Stop the listener with SIGTERM. It binds one private IPv4 address and permits
-one pinned peer address and certificate over TLS 1.3. The private JSON object
-uses schema `dispatch-intake-v1` with `local`, `peer`, `port`, absolute
-`openssl`, `certificate`, `key`, `peer_certificate` paths, SHA-256 DER
-`local_pin` and `peer_pin`, and a nonempty `rules` list.
+Stop the listener with SIGTERM. The private JSON object uses schema
+`dispatch-intake-v1` with `local`, `port`, absolute `openssl`, `certificate`,
+`key`, `peer_certificate` paths, SHA-256 DER `local_pin` and `peer_pin`,
+a nonempty `rules` list and an explicit source address policy.
+
+Bind one numeric IPv4 private, link-local or loopback address, or an IPv6
+unique-local or loopback address. IPv6 listeners are IPv6-only. Specify
+`allowed_sources` as 1–32 distinct addresses in the listener family.
+The original single-address `peer` setting remains valid instead of
+`allowed_sources`. Supplying both is an error. Wildcards, public addresses,
+IPv4-mapped IPv6 addresses, zone identifiers and network ranges are rejected.
+
+For a loopback tunnel, use `"local": "::1", "allowed_sources": ["::1"]`
+on an IPv6 listener or the corresponding IPv4 loopback addresses. The sender's
+`peer` and `port` identify the tunnel endpoint. Keep `server_name` bound to
+the server certificate's SAN. Mutual TLS 1.3 still checks the pinned pair.
+Changing the socket addresses or ports with the same pair and journal
+preserves task identity and replay protection.
 
 An `enqueue` rule has `kind`, unique `ticket`, `target`, `binding` from
 `cli.target_binding`, and absolute worker `config`. Send exactly the compact
@@ -297,10 +310,18 @@ Git history and does not run project tests.
 
 The receiver accepts review bundles only from its pinned peer. Each
 `source_reviews` entry selects an existing route `journal` and the absolute
-path of an operator-owned `authority` file. Both hosts independently approve
-the project name, base and candidate commit IDs. The sender discovers the
+path of an operator-owned `authority` file. The default policy pins an
+exact project, base and candidate on both hosts. For successive candidates
+under one standing approval, the receiver sets `mode` to `standing`, `source`
+to JSON null and `pin_kind` to `gitlink` for the approved base's
+`verified_tooling` gitlink or `self` for a tooling base that is itself the
+pin and has no such gitlink. Keep the approved paths and a unique policy
+generation. The sender still selects the exact local source commit.
+For standing extraction append `--source FULL_COMMIT` to the command below.
+The sender discovers the
 receiver’s pin, generation, allowed paths and size bound through a fresh
-authenticated challenge. Local repository paths stay private. Each uses its own absolute repository
+authenticated challenge. Local repository paths stay private.
+Each uses its own absolute repository
 path. Keep the policy private and remove the receiver approval to revoke it.
 
 The sender uses only `project`, `base`, `source` and `repository`. The receiver uses `project`, `base`, `source`, `pin`, `generation`,

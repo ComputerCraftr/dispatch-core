@@ -20,7 +20,7 @@ from typing import Any
 
 from .cli import enqueue_bound
 from .completion import assignment, completion
-from .fields import fields, pairs
+from .fields import fields, pairs, strings
 from .receipt_keys import derive
 from .transport import Handler, Intake
 
@@ -101,16 +101,45 @@ def handler(rule: dict[str, Any], key: bytes) -> Handler:
     return accept
 
 
-def private_address(value: str) -> str:
-    address = ipaddress.IPv4Address(value)
-    if (
-        not address.is_private
-        or address.is_unspecified
-        or address.is_multicast
-        or address.is_reserved
+def private_address(value: object) -> str:
+    """Accept only numeric unicast private or loopback transport locators."""
+    if not isinstance(value, str) or "%" in value:
+        raise ValueError("unscoped address literal required")
+    address = ipaddress.ip_address(value)
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        raise ValueError("IPv4-mapped source is ambiguous")
+    if address.is_loopback:
+        return str(address)
+    if isinstance(address, ipaddress.IPv6Address):
+        if address in ipaddress.IPv6Network("fc00::/7"):
+            return str(address)
+    elif any(
+        address in ipaddress.IPv4Network(network)
+        for network in (
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "169.254.0.0/16",
+        )
     ):
-        raise ValueError("specific private address required")
-    return str(address)
+        return str(address)
+    raise ValueError("specific private address required")
+
+
+def listener_policy(cfg: dict[str, Any]) -> tuple[str, frozenset[str]]:
+    """Source filtering is local to this listener, independent of TLS identity."""
+    local = private_address(cfg["local"])
+    if ("peer" in cfg) == ("allowed_sources" in cfg):
+        raise ValueError("one explicit source policy required")
+    values = (
+        strings(cfg["allowed_sources"]) if "allowed_sources" in cfg else (cfg["peer"],)
+    )
+    sources = frozenset(private_address(v) for v in values)
+    if not 1 <= len(sources) <= 32 or len(sources) != len(values):
+        raise ValueError("expected distinct source addresses")
+    if any((":" in v) != (":" in local) for v in sources):
+        raise ValueError("source family differs from listener")
+    return local, sources
 
 
 def route_journals(rules: list[dict[str, Any]]) -> tuple[Path, ...]:
@@ -168,7 +197,7 @@ def serve(config_path: Path) -> None:
     if cfg["schema"] != "dispatch-intake-v1" or not 1 <= len(cfg["rules"]) <= 128:
         raise ValueError("invalid intake configuration")
     journals = route_journals(cfg["rules"])
-    local, peer = private_address(cfg["local"]), private_address(cfg["peer"])
+    local, sources = listener_policy(cfg)
     cert, private, ca = map(
         Path, (cfg["certificate"], cfg["key"], cfg["peer_certificate"])
     )
@@ -239,7 +268,7 @@ def serve(config_path: Path) -> None:
     class PeerOnly(socket.socket):
         def accept(self) -> tuple[socket.socket, Any]:
             client, remote = super().accept()
-            if remote[0] != peer:
+            if remote[0] not in sources:
                 client.close()
                 raise TimeoutError
             return client, remote
@@ -251,7 +280,10 @@ def serve(config_path: Path) -> None:
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, finish)
-    with PeerOnly(socket.AF_INET, socket.SOCK_STREAM) as listener:
+    family = socket.AF_INET6 if ":" in local else socket.AF_INET
+    with PeerOnly(family, socket.SOCK_STREAM) as listener:
+        if family == socket.AF_INET6:
+            listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind((local, cfg["port"]))
         listener.listen(4)
