@@ -378,6 +378,10 @@ def main() -> None:
     for path in sorted(folder.glob("*.json")):
         try:
             policy = setup.private_json(path)
+            # A directory change can precede authenticated registration.
+            # Only the wake sweep should attempt deferred admissions.
+            if "registered_peer" in policy:
+                continue
             if policy.get("auto_submit") is True and time.time() < int(
                 str(policy["admit_by"])
             ):

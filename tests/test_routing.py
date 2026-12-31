@@ -483,6 +483,8 @@ class Routes(unittest.TestCase):
         task = json.loads(output.getvalue())["armed"]
         self.assertEqual(setup.private_json(path), local)
         self.assertEqual(setup.private_json(next_path), new)
+        with patch.object(sys, "argv", ["approval", str(self.config)]):
+            approval.main()
         self.bindings[lane] = binding
         approval.continue_ready(self.config)
         self.assertFalse(self.request(lane))
