@@ -91,6 +91,7 @@ class PortableEnrollmentTests(unittest.TestCase):
                 self.assertEqual(
                     challenge[:32], hmac.digest(key, hello + challenge[32:], "sha256")
                 )
+                self.assertEqual(json.loads(challenge[32:])["profile"], shell)
                 packet = renewal.REGISTER + routing.encode(
                     dict(
                         lane="portable-v1",

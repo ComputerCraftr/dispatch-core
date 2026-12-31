@@ -474,7 +474,10 @@ def handler(
             raise ValueError("unexpected registration")
         if prefix == HELLO:
             challenge = (os.urandom(32).hex(), time.monotonic() + 30)
-            raw = routing.encode({"nonce": challenge[0]})
+            reply: dict[str, object] = {"nonce": challenge[0]}
+            if portable:
+                reply["profile"] = policy["shell"]
+            raw = routing.encode(reply)
         else:
             pending, challenge = challenge, None
             if (
@@ -491,7 +494,7 @@ def handler(
     return serve
 
 
-def _exchange(config: Path, lane: str, report: dict[str, Any]) -> dict[str, Any]:
+def _exchange(config: Path, lane: str, report: dict[str, Any] | None) -> dict[str, Any]:
     peer, port, context, pin, key = sender.connection(config)
     name = str(setup.private_json(config)["server_name"])
 
@@ -510,7 +513,21 @@ def _exchange(config: Path, lane: str, report: dict[str, Any]) -> dict[str, Any]
         return cast(dict[str, Any], result)
 
     hello = send(HELLO, dict(lane=lane, nonce=os.urandom(32).hex()))
+    if report is None:
+        preview = fields(hello, {"nonce", "profile"})["profile"]
+        if not isinstance(preview, dict):
+            raise ValueError("invalid portable profile")
+        return cast(dict[str, Any], preview)
     return send(REGISTER, dict(lane=lane, nonce=hello["nonce"], report=report))
+
+
+def preview_profile(config: Path, lane: str) -> bytes:
+    """Display signed data for local operator review without enabling or running it."""
+    routing.lanes([lane])
+    profile = _exchange(config, lane, None)
+    if profile.get("lane") != lane or profile.get("capability") != "portable-check-v1":
+        raise ValueError("unexpected portable profile")
+    return routing.encode(profile)
 
 
 def renew(config: Path, lane: str) -> None:

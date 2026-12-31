@@ -294,11 +294,25 @@ def main() -> None:
         inspect_wheel(tooling_files[0], tooling=True)
         venv = scratch / "venv"
         run(
-            [executable, "-I", "-B", "-m", "venv", "--without-pip", str(venv)],
+            [
+                executable,
+                "-I",
+                "-B",
+                "-m",
+                "venv",
+                "--without-pip",
+                "--copies",
+                str(venv),
+            ],
             cwd=scratch,
             env=env,
         )
         python = venv / "bin/python"
+        # Do not inherit the hosted tool cache's group-write permissions.
+        target = python.resolve(strict=True)
+        if target.parent != venv / "bin" or target.stat().st_nlink != 1:
+            raise ValueError("expected a private interpreter copy")
+        target.chmod(0o700)
         missing = subprocess.run(
             [
                 executable,

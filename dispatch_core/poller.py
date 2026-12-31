@@ -785,6 +785,7 @@ def main() -> None:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--lease-fd", type=int)
     options = parser.add_mutually_exclusive_group()
+    options.add_argument("--preview-profile")
     options.add_argument("--run-one")
     options.add_argument("--migrate-lane")
     options.add_argument("--enroll-stage-lane")
@@ -792,7 +793,13 @@ def main() -> None:
     args = parser.parse_args()
     if args.lease_fd is not None and args.run_one is None:
         raise ValueError("lease channel requires a single child")
-    if args.enroll_stage_lane is not None:
+    if args.preview_profile is not None:
+        from . import renewal
+
+        print(
+            renewal.preview_profile(args.config, args.preview_profile).decode("ascii")
+        )
+    elif args.enroll_stage_lane is not None:
         enroll_stage_lane(args.config, args.enroll_stage_lane)
     elif args.migrate_lane is not None:
         migrate_lane(args.config, args.migrate_lane)
