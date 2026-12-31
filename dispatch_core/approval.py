@@ -163,7 +163,7 @@ def continue_ready(config: Path) -> None:
             approved(
                 config, path, submit=True, expected_policy=sha(routing.encode(policy))
             )
-        except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+        except (KeyError, OSError, TypeError, ValueError):
             logging.warning("invalid or unavailable staged approval: %s", path.name)
 
 

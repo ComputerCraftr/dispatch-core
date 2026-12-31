@@ -199,9 +199,22 @@ The command prints `armed` with the successor ID. It does not start the job.
 The wake service must have `continuation_config` pointing at the same headless
 configuration. It rechecks the source and policy before admitting the successor,
 and requires a qualified predecessor with a consumed receipt and no blocker.
-Only one successor is allowed. The same lane cannot rerun the same source,
-and the successor cannot itself have a successor. Admission closes after the
-parent’s configured timeout plus 120 seconds from staging.
+Each predecessor can have one successor. A routed successor can itself
+become a predecessor. Every edge needs independent approval and a consumed,
+successful receipt. The same lane cannot rerun its immediate parent's source.
+Admission closes after the parent's configured timeout plus 120 seconds from
+staging.
+
+### Staging independent work
+
+Use `dispatch --config /absolute/path/headless.json route --kind audit-v1 --ready-only`
+to stage a source-bound item without a predecessor. The wake service checks
+the immutable approval, current lane and source and can admit it within
+120 seconds. Once admitted the task follows normal queue rules. Waiting
+for a slot does not expire the task. This option cannot be combined with
+`--after-task`. Previously recorded approvals do not become ready items.
+The command returns an armed identity. Check the journal for admission,
+execution and the resulting notification separately.
 
 ### Immediate submission
 
