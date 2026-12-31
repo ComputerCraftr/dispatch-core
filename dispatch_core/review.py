@@ -44,12 +44,17 @@ class Policy:
         standing = item.get("mode") == "standing"
         keys = {"project", "base", "source", "pin", "generation", "repository", "paths"}
         raw = fields(item, keys | {"mode", "pin_kind"} if standing else keys)
-        if standing and raw["source"] is not None:
-            raise ValueError("standing authority must not pin one source")
+        source = raw["source"]
+        if standing:
+            if source is not None:
+                raise ValueError("standing authority must not pin one source")
+            source = ""
+        elif not isinstance(source, str):
+            raise ValueError("fixed authority requires an exact source")
         return cls(
             raw["project"],
             raw["base"],
-            "" if standing else raw["source"],
+            source,
             raw["pin"],
             raw["generation"],
             Path(raw["repository"]),
@@ -109,7 +114,7 @@ class Policy:
             + data
         )
 
-    def unpack(self, packet: bytes) -> tuple[str, bytes]:
+    def _header(self, packet: bytes) -> tuple[str, str, bytes]:
         header, sep, data = packet.partition(b"\n")
         if not sep or not header.startswith(PREFIX) or len(header) > 1024:
             raise ValueError("invalid review header")
@@ -130,6 +135,17 @@ class Policy:
         tree = item["tree"]
         if not isinstance(tree, str):
             raise TypeError("invalid tree")
+        source = item["source"]
+        if not isinstance(source, str) or not source:
+            raise ValueError("missing review source")
+        return source, tree, data
+
+    def select(self, packet: bytes) -> Policy:
+        source, _, _ = self._header(packet)
+        return replace(self, source=source) if self.standing else self
+
+    def unpack(self, packet: bytes) -> tuple[str, bytes]:
+        _, tree, data = self._header(packet)
         if self.packet(tree, data) != packet:
             raise ValueError("unapproved or corrupted review")
         return tree, data
@@ -208,11 +224,15 @@ def authorize(path: Path, packet: bytes, response: bytes, key: bytes) -> Policy:
     ):
         raise ValueError("unauthenticated review scope")
     decoded = json.loads(body, object_pairs_hook=pairs)
-    standing = isinstance(decoded, dict) and decoded.get("mode") == "standing"
     keys = {"source", "base", "pin", "paths", "generation", "limit"}
-    raw = fields(decoded, keys | {"mode", "pin_kind"} if standing else keys)
-    if standing and raw["source"] is not None:
-        raise ValueError("invalid standing source scope")
+    try:
+        raw = fields(decoded, keys)
+        standing = False
+    except ValueError:
+        raw = fields(decoded, keys | {"mode", "pin_kind"})
+        if raw["mode"] != "standing" or raw["source"] is not None:
+            raise ValueError("invalid standing source scope") from None
+        standing = True
     policy = Policy(
         local["project"],
         local["base"],
@@ -253,15 +273,7 @@ def handler(journal: Path, peer: str, key: bytes, authority: Path) -> transport.
             raise ValueError("review authority changed")
         if packet.startswith(QUERY):
             return _limits(approved, packet, key)
-        selected = approved
-        if approved.standing:
-            header, sep, _ = packet.partition(b"\n")
-            if not sep or len(header) > 1024:
-                raise ValueError("invalid review header")
-            item = json.loads(header[len(PREFIX) :], object_pairs_hook=pairs)
-            if not isinstance(item, dict) or not isinstance(item.get("source"), str):
-                raise ValueError("missing standing source")
-            selected = replace(approved, source=item["source"])
+        selected = approved.select(packet)
         digest = hashlib.sha256(packet).hexdigest()
         with database.transaction(journal) as db:
             stored = _stored(db, peer, selected, digest)

@@ -111,6 +111,12 @@ class ReviewTests(unittest.TestCase):
         for paths in (("sample.py",), ("sample.py", "deploy/")):
             with self.assertRaises(ValueError):
                 replace(self.policy, paths=paths).check(self.packet, self.root)
+        config = json.loads(self.auth.read_bytes())
+        for source in (None, ["invalid"], 42):
+            self.auth.write_text(json.dumps(dict(config, source=source)))
+            with self.assertRaises(ValueError):
+                review.Policy.load(self.auth)
+        self.auth.write_text(json.dumps(config))
         self.auth.write_bytes(
             self.auth.read_bytes().replace(b"test/project", b"x/project")
         )
