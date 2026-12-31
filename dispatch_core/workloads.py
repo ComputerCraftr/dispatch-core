@@ -299,15 +299,14 @@ def renewal_fields(policy: dict[str, Any]) -> dict[str, Any]:
     return fields(policy, keys)
 
 
-def verify_renewal(
-    previous: dict[str, Any], policy: dict[str, Any], report: dict[str, Any], peer: str
-) -> dict[str, Any]:
-    """Verify a trusted fresh report against an explicitly preapproved renewal."""
-    old = renewal_contract(previous, executor=True)
-    rules = renewal_fields(policy)
+def _verify_peer(
+    old: dict[str, Any],
+    new: dict[str, Any],
+    rules: dict[str, Any],
+    measured: dict[str, Any],
+    peer: str,
+) -> None:
     release_only = "previous_release" in rules
-    measured = fields(report, {"peer", "release", "project", "runtime", "package"})
-    new = renewal_contract(rules["contract"], executor=False)
     hashes = [
         peer,
         rules["peer"],
@@ -338,6 +337,17 @@ def verify_renewal(
             != fingerprint(old | {"revision": old["revision"] + 1})
         ):
             raise ValueError("release-only renewal changed workload")
+
+
+def verify_renewal(
+    previous: dict[str, Any], policy: dict[str, Any], report: dict[str, Any], peer: str
+) -> dict[str, Any]:
+    """Verify a trusted fresh report against an explicitly preapproved renewal."""
+    old = renewal_contract(previous, executor=True)
+    rules = renewal_fields(policy)
+    measured = fields(report, {"peer", "release", "project", "runtime", "package"})
+    new = renewal_contract(rules["contract"], executor=False)
+    _verify_peer(old, new, rules, measured, peer)
     if (
         any(
             old.get(k) != new.get(k)
