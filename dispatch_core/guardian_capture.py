@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from pathlib import Path
 from socket import socket
 from typing import Protocol
 
@@ -13,7 +12,7 @@ from verified_tooling.git_support import guardian_native
 from verified_tooling.process import guardian_service as service
 from verified_tooling.process.guardian_build import Target
 
-from . import guardian_review
+from . import guardian_database, guardian_isolation, guardian_review
 
 # Reviewed Isabelle2026 096842708b28 preflight, never selected by the job.
 MANDATORY = (
@@ -39,9 +38,15 @@ class Verifier(Protocol):
 
     @property
     def channel(self) -> socket: ...
-    def arm(self, log: Path, setup: Callable[[str], None]) -> None: ...
+    def arm(
+        self,
+        command: tuple[str, ...],
+        setup: Callable[[str], None],
+        seal: Callable[[], None],
+    ) -> None: ...
+    def database(self, name: str) -> tuple[int, str]: ...
     def result(self) -> NativeResult: ...
-    def read_build_uuid(self, database: Path, name: str) -> str: ...
+    def read_build_uuid(self, database: int, name: str) -> str: ...
 
 
 class Capture:
@@ -49,38 +54,100 @@ class Capture:
         self,
         permit: service.Permit,
         verifier: Verifier,
-        authenticate: Callable[[], None],
+        authenticate: Callable[[], int],
+        verifier_uid: int,
     ):
         self.permit = permit
         self.scope = guardian_review.authority_for(permit)
         self.verifier = verifier
         self.authenticate = authenticate
-        self.authenticate()
-        parent = service.STATE / "native"
+        parent = service.SLOT / "native"
         service.trusted(parent)
         log = parent / f"{permit.task}-{permit.generation}"
         log.mkdir(mode=0o700)
         self.targets = {
             row.name: Target(permit, row.name, log) for row in self.scope.sessions
         }
+        self.log = log
         self.closed = False
-        verifier.arm(log, self.session_setup)
+        self.started: set[str] = set()
+        self.sealed: (
+            tuple[bytes, NativeResult, dict[str, guardian_database.Database]] | None
+        ) = None
+        self.uid = verifier_uid
+        verifier.arm(
+            guardian_isolation.verifier_command(verifier_uid),
+            self.session_setup,
+            self.seal,
+        )
+
+    def live(self) -> service.Permit:
+        current = service.permit()
+        if (
+            replace(self.permit, deadline_ns=current.deadline_ns) != current
+            or current.deadline_ns < self.permit.deadline_ns
+        ):
+            raise ValueError("changed live generation")
+        current.check(
+            current.owner, current.ticks, current.request.encode(), self.permit.boot
+        )
+        return current
 
     def session_setup(self, name: str) -> None:
         if self.closed or name not in self.targets:
             self.closed = True
+            self.sealed = None
             raise ValueError("unexpected native setup")
         try:
-            self.authenticate()
+            if self.authenticate() != self.uid:
+                raise PermissionError("changed setup identity")
             self.targets[name].session_setup(name)
+            self.started.add(name)
         except BaseException:
             self.closed = True
             raise
 
-    def publish(self, permit: service.Permit) -> None:
-        if self.closed:
-            raise ValueError("native capture already closed")
+    def seal(self) -> None:
+        """Latch one authenticated result while the verifier is still in the leaf."""
+        if self.closed or self.started != self.targets.keys():
+            self.closed = True
+            self.sealed = None
+            raise ValueError("missing fresh setup or duplicate handoff")
         self.closed = True
+        uid = self.authenticate()
+        if uid != self.uid:
+            raise PermissionError("changed verifier identity")
+        fence = service.running_execution(self.live())
+        result = self.verifier.result()
+        databases: dict[str, guardian_database.Database] = {}
+
+        def check() -> None:
+            self.live()
+
+        for name in self.targets:
+            fd, digest = self.verifier.database(name)
+            databases[name] = guardian_database.seal(
+                self.log / (name + ".db"),
+                name,
+                fd,
+                digest,
+                uid,
+                check,
+                self.verifier.read_build_uuid,
+            )
+        if (
+            self.authenticate() != uid
+            or service.running_execution(self.live()) != fence
+        ):
+            raise ValueError("changed verifier execution")
+        self.sealed = fence, result, databases
+
+    def publish(self, permit: service.Permit) -> None:
+        sealed, self.sealed = self.sealed, None
+        self.closed = True
+        if sealed is None:
+            raise ValueError("missing sealed native capture")
+        fence, result, databases = sealed
         if (
             replace(self.permit, deadline_ns=permit.deadline_ns) != permit
             or permit.deadline_ns < self.permit.deadline_ns
@@ -88,16 +155,16 @@ class Capture:
         ):
             raise ValueError("changed capture authority")
         retirement = service.retired_execution(permit)
-        self.authenticate()
-        result = self.verifier.result()
+        if retirement != fence:
+            raise ValueError("different execution retired")
         frames = tuple(
             target.finish(
                 build_uuid=uuid,
-                read_build_uuid=self.verifier.read_build_uuid,
+                read_build_uuid=databases[name].read_uuid,
                 kernel_capture=packet,
             )
-            for target, (uuid, packet) in zip(
-                self.targets.values(), result.targets, strict=True
+            for (name, target), (uuid, packet) in zip(
+                self.targets.items(), result.targets, strict=True
             )
         )
         capture = guardian_native.collect(
@@ -108,7 +175,6 @@ class Capture:
             mandatory=MANDATORY,
             frames=frames,
         )
-        self.authenticate()
         if service.retired_execution(permit) != retirement:
             raise ValueError("changed native retirement")
         guardian_review.publish_native(

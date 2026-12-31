@@ -21,7 +21,7 @@ from verified_tooling.git_support.source_revision import Repository, oid
 from verified_tooling.process import guardian_seal, linux_guardian
 from verified_tooling.process import guardian_service as service
 
-from . import lease_guard, routing, workloads
+from . import guardian_isolation, lease_guard, routing, workloads
 from .fields import fields
 from .guardian_capture import Verifier
 
@@ -293,7 +293,9 @@ class VerifierPeer:
     owner: Launcher
     uid: int
 
-    def authenticate(self, offer: routing.Offer, control: int, proof: int) -> None:
+    def authenticate(
+        self, offer: routing.Offer, control: int, proof: int, pids: int
+    ) -> int:
         channel = self.verifier.channel
         if (
             self.uid <= 0
@@ -307,6 +309,14 @@ class VerifierPeer:
         pid, fd = service.peer_fd(channel, self.uid)
         try:
             self.owner.check(pid, fd)
+            proc = Path(f"/proc/{pid}")
+            claim = linux_guardian.Claim(
+                offer.task, offer.claim_gen, 4, 6 << 30, pids, 680
+            )
+            guardian_isolation.require_leaf(proc, control, claim)
+            guardian_isolation.require_process(proc, self.uid, service.RUNTIME)
+            self.owner.check(pid, fd)
+            return self.uid
         finally:
             os.close(fd)
 

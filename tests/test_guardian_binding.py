@@ -20,7 +20,7 @@ from unittest.mock import Mock, patch
 
 if TYPE_CHECKING or sys.platform == "linux":
     from dispatch_core import guardian_binding as bridge
-    from dispatch_core import lease_guard, routing, workloads
+    from dispatch_core import guardian_isolation, lease_guard, routing, workloads
     from verified_tooling.git_support.source_revision import Repository
     from verified_tooling.process import guardian_seal
     from verified_tooling.process import guardian_service as service
@@ -72,9 +72,11 @@ class BindingTests(unittest.TestCase):
         )
 
     def test_verifier_requires_independent_pinned_identity(self) -> None:
+        self.enterContext(patch.object(guardian_isolation, "require_leaf"))
+        self.enterContext(patch.object(guardian_isolation, "require_process"))
         peer = bridge.VerifierPeer(Mock(channel=self.server), self.owner, os.getuid())
         control, proof = os.getuid() + 1, os.getuid() + 2
-        peer.authenticate(self.offer, control, proof)
+        peer.authenticate(self.offer, control, proof, 64)
         for bad in (
             replace(peer, uid=0),
             replace(peer, uid=proof),
@@ -83,10 +85,13 @@ class BindingTests(unittest.TestCase):
             replace(peer, owner=replace(self.owner, ticks=0)),
         ):
             with self.assertRaises(PermissionError):
-                bad.authenticate(self.offer, control, proof)
+                bad.authenticate(self.offer, control, proof, 64)
         with self.assertRaises(PermissionError):
             peer.authenticate(
-                replace(self.offer, claim_gen=self.offer.claim_gen + 1), control, proof
+                replace(self.offer, claim_gen=self.offer.claim_gen + 1),
+                control,
+                proof,
+                64,
             )
 
     def fixture(self, role: str) -> routing.Offer:

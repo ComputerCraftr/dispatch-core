@@ -152,13 +152,14 @@ def supervise_isolated(
     if admission.verifier is None:
         raise PermissionError("isolated native verifier unavailable")
     peer = admission.verifier
-    control, proof, _, _ = host_policy()
-    if control != admission.control_uid:
+    control, proof, _, pids = host_policy()
+    if control != admission.control_uid or peer.uid in (control, proof):
         raise PermissionError("changed controller account")
     capture = Capture(
         refresh(),
         peer.verifier,
-        lambda: peer.authenticate(admission.offer, control, proof),
+        lambda: peer.authenticate(admission.offer, control, proof, pids),
+        peer.uid,
     )
     remaining = (end - time.monotonic_ns()) / 1e9
     if remaining <= 0:

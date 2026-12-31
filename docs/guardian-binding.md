@@ -168,18 +168,56 @@ Before admission the host authority needs the following inputs.
   from an offer. The peer must connect after dropping privileges. The
   controller checks the kernel peer UID, pidfd, start time, boot and
   admission identity at setup and around result collection.
-* Provision a protected `native` directory beneath the guardian state root.
-  Each generation reserves a fresh private log directory. The trusted
-  adapter must broker verifier-only database access and seal the exact
-  output inode under root ownership before review. Never run Java or ML
-  as root or make the directory job-writable. Forward each live setup
-  synchronously and drain callbacks before retirement. Bound all adapter
-  I/O by the current permit. Read the UUID through Isabelle
-  `Store.read_build_uuid` on the supplied private database only.
-* After retirement, `Capture.publish` joins the VT target frames with the
-  independently enrolled graph and seven mandatory rules. Publication
-  records the observation last. The supervisor renews the original lease
-  before final review. Only VT `accept_review` can grant credit.
+* Keep the ML sandbox on the original VT command. The verifier command
+  reuses the VT isolation flags with a separate writable directory and a
+  single private socket. An operator-supplied provider must register the
+  callbacks before the supervisor starts. Registration alone must never
+  start Java outside the fenced leaf.
+* Both sandboxes must join the **same** VT claim leaf before executing.
+  Keep the existing exclusive subreaper and pidfd owner. The kernel
+  checks require the recorded device and inode, CPU quota 400000/100000,
+  6 GiB memory, no swap and the approved PID limit. No additional resource
+  allocation or new timer is available. Refuse an unverified membership,
+  process identity, namespace or image. Authenticate the peer on each setup
+  and on both sides of the handoff.
+* At the last live callback, close and checkpoint each private Store.
+  Supply one borrowed file descriptor and authenticated SHA-256 per
+  target over the verifier channel. The controller streams a fresh 0400
+  copy onto the same lease volume. It gives the verifier a read-only
+  descriptor for this copy, never a writable handle or a path from the
+  job. The adapter must use Isabelle `Store.read_build_uuid` on this
+  exact copy with no fallback store. Finish within the original execution
+  budget and serialize all callbacks before exiting. Keep the descriptor
+  alive through the call and close it in the adapter on every exit.
+* Only after the guardian reaps the entire leaf may the controller compare
+  the retirement fence with the live capture, recheck the protected inode,
+  join the enrolled graph and seven mandatory rules, and publish. Review
+  never contacts a process that should already be dead. Only VT
+  `accept_review` can grant credit. Retain interrupted records and capacity
+  for reconciliation.
+
+### Host provisioning for operator review
+
+1. Review the paired wheels, runtime seal, source export and policy above.
+   Provide a separate locked verifier UID and private group, distinct from
+   the controller and proof account. Under the 12 GiB lease mount reserve
+   root-owned `native` mode 0700 and an empty verifier-owned `verifier`
+   mode 0700. Neither is visible to the ML sandbox. Budget the original
+   databases and protected copies together.
+2. Seal `/bin/java`, the fixed `/bin/verifier` entry, the observed JVM
+   classpath and the `/observer` mount point in the reviewed runtime.
+   Provide only a root-owned Unix sequenced-packet socket at
+   `/run/dispatch-guardian/observer` with a dedicated verifier group,
+   mode 0660. Keep all broker keys, environment and descriptors out of
+   both sandboxes. Use the exact PATH, HOME and TMPDIR in the command.
+3. The fixed VT launch gate currently drops to one UID before invoking
+   the ML sandbox. An approved paired launch gate and native channel
+   provider are still required. They must pin the verifier independently
+   at spawn, place both siblings before either runs, close inherited
+   descriptors and separate the ML protocol from the observer channel.
+   Do not substitute an unsupervised JVM, a second claim, or a stock JVM
+   that launches ML under its own credentials. Keep the installed entry
+   disabled until operator approval and the following trials.
 
 ### Required isolation trials before activation
 

@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from dispatch_core import guardian_capture as bridge
+from dispatch_core import guardian_isolation
 from dispatch_core import guardian_review as review
 from verified_tooling.git_support import guardian_observer as observer
 from verified_tooling.git_support.source_revision import wire
@@ -223,7 +224,7 @@ class GuardianReviewTests(unittest.TestCase):
         folder = self.root / "slot/input"
         folder.mkdir(parents=True)
         (folder / "request").write_bytes(self.request)
-        (self.root / "native").mkdir()
+        (self.root / "slot/native").mkdir()
         graph = wire(
             [
                 "isabelle-dependencies-v1",
@@ -255,18 +256,35 @@ class GuardianReviewTests(unittest.TestCase):
         self.enterContext(
             patch.object(service, "retired_execution", return_value=fence)
         )
-        self.authenticate = Mock()
-        capture = bridge.Capture(self.permit, peer, self.authenticate)
-        database = self.root / "native" / (self.permit.task + "-1") / "One.db"
-        peer.arm.assert_called_once_with(database.parent, capture.session_setup)
+        self.authenticate = Mock(return_value=os.getuid())
+        self.enterContext(
+            patch.object(
+                guardian_isolation, "verifier_command", return_value=("fixed",)
+            )
+        )
+        capture = bridge.Capture(self.permit, peer, self.authenticate, os.getuid())
+        database = self.root / "slot/native" / (self.permit.task + "-1") / "One.db"
+        peer.arm.assert_called_once_with(
+            ("fixed",), capture.session_setup, capture.seal
+        )
+        source = self.root / "export"
+        raw = b"private record"
+        source.write_bytes(raw)
+        stream = self.enterContext(source.open("rb"))
+        peer.database.return_value = stream.fileno(), digest(raw)
         return capture, peer, database
 
     def test_live_setup_to_retired_private_database(self) -> None:
         capture, peer, db = self.armed()
         capture.session_setup("One")
-        db.write_bytes(b"private record")
+        capture.seal()
+        peer.read_build_uuid.assert_called_once()
+        self.assertEqual(db.read_bytes(), b"private record")
+        self.assertEqual(db.stat().st_mode & 0o777, 0o400)
+        self.authenticate.side_effect = PermissionError("already reaped")
+        peer.reset_mock()
         capture.publish(self.permit)
-        peer.read_build_uuid.assert_called_once_with(db, "One")
+        self.assertFalse(peer.mock_calls)
         self.assertTrue(
             (
                 self.root / "observations" / self.permit.request / "observation.json"
@@ -277,50 +295,73 @@ class GuardianReviewTests(unittest.TestCase):
             capture.publish(self.permit)
 
     def test_absent_live_callback_refuses_cached_record(self) -> None:
-        capture, peer, db = self.armed()
-        db.write_bytes(b"cached")
+        capture, peer, _ = self.armed()
         with self.assertRaisesRegex(ValueError, "missing fresh"):
-            capture.publish(self.permit)
+            capture.seal()
         peer.read_build_uuid.assert_not_called()
 
     def test_unmatched_database_identity_blocks_publication(self) -> None:
-        capture, peer, db = self.armed()
+        capture, peer, _ = self.armed()
         capture.session_setup("One")
-        db.write_bytes(b"wrong uuid")
         peer.read_build_uuid.return_value = "other"
+        capture.seal()
         with self.assertRaisesRegex(ValueError, "identity mismatch"):
             capture.publish(self.permit)
         self.assertFalse(any((self.root / "observations").iterdir()))
 
     def test_revoked_verifier_blocks_publication(self) -> None:
-        capture, _, db = self.armed()
+        capture, _, _ = self.armed()
         capture.session_setup("One")
-        db.write_bytes(b"record")
-        self.authenticate.side_effect = [None, PermissionError("lost peer")]
+        self.authenticate.side_effect = [os.getuid(), PermissionError("lost peer")]
         with self.assertRaisesRegex(PermissionError, "lost peer"):
+            capture.seal()
+        with self.assertRaisesRegex(ValueError, "missing sealed"):
             capture.publish(self.permit)
         self.assertFalse(any((self.root / "observations").iterdir()))
 
     def test_stale_generation_never_queries_verifier(self) -> None:
         capture, peer, _ = self.armed()
+        capture.session_setup("One")
+        capture.seal()
+        peer.reset_mock()
         with self.assertRaisesRegex(ValueError, "changed capture"):
             capture.publish(replace(self.permit, generation=2))
         peer.result.assert_not_called()
 
     def test_late_private_capture_cannot_publish(self) -> None:
-        capture, _, db = self.armed()
+        capture, _, _ = self.armed()
         capture.session_setup("One")
-        db.write_bytes(b"record")
         with patch.object(time, "monotonic_ns", return_value=self.permit.deadline_ns):
             with self.assertRaisesRegex(ValueError, "expired"):
-                capture.publish(self.permit)
+                capture.seal()
         self.assertFalse(any((self.root / "observations").iterdir()))
 
     def test_changed_retirement_rejects_native_packet(self) -> None:
-        capture, _, db = self.armed()
+        capture, _, _ = self.armed()
         capture.session_setup("One")
-        db.write_bytes(b"record")
+        capture.seal()
         with patch.object(service, "retired_execution", return_value=b"other"):
             with self.assertRaisesRegex(ValueError, "different execution"):
                 capture.publish(self.permit)
         self.assertFalse(any((self.root / "observations").iterdir()))
+
+    def test_mismatched_export_hash_holds_incomplete_copy(self) -> None:
+        capture, peer, _ = self.armed()
+        capture.session_setup("One")
+        peer.database.return_value = (peer.database.return_value[0], "0" * 64)
+        with self.assertRaisesRegex(ValueError, "changed native database"):
+            capture.seal()
+        peer.read_build_uuid.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "missing sealed"):
+            capture.publish(self.permit)
+
+    def test_database_replacement_before_retirement_blocks_review(self) -> None:
+        capture, _, db = self.armed()
+        capture.session_setup("One")
+        capture.seal()
+        old = db.with_suffix(".old")
+        db.rename(old)
+        db.write_bytes(old.read_bytes())
+        db.chmod(0o400)
+        with self.assertRaisesRegex(ValueError, "changed sealed"):
+            capture.publish(self.permit)
