@@ -117,6 +117,34 @@ class PrintTests(unittest.TestCase):
                 self.assertNotIn("--model", argv)
             self.assertEqual(turn.verify(0, self.wire(self.rows(turn))), self.sid)
 
+    def test_only_empty_tool_inventory_is_accepted(self) -> None:
+        invalid: tuple[object, ...] = (
+            None,
+            False,
+            0,
+            "",
+            "[]",
+            {},
+            [None],
+            [{}],
+            [""],
+            ["run_command"],
+            ["write_to_file", "read_url"],
+            ["mcp"],
+        )
+        for model in (None, "fixture-alias"):
+            turn = FreshPrint(self.turn.event, self.turn.cwd, model)
+            rows = self.rows(turn)
+            self.assertEqual(turn.verify(0, self.wire(rows)), self.sid)
+            for tools in invalid:
+                with self.subTest(model=model, tools=tools):
+                    rows[0]["init"]["tools"] = tools
+                    with self.assertRaises(ValueError):
+                        turn.verify(0, self.wire(rows))
+            del rows[0]["init"]["tools"]
+            with self.assertRaises(ValueError):
+                turn.verify(0, self.wire(rows))
+
     def test_done_metrics_and_single_matching_line_ending(self) -> None:
         rows = self.rows(self.turn)
         del rows[-2]

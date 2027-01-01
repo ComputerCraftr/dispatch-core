@@ -104,6 +104,7 @@ class FreshPrint:
         init = fields(first["init"], keys | {"model"} if self.model else keys)
         if (
             init["cwd"] != str(self.cwd)
+            or init["tools"] != []
             or init["permission_mode"] != "request-review"
             or init.get("model") != self.model
         ):
