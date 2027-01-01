@@ -107,8 +107,8 @@ def _pending(journal: Path, event: str) -> None:
         db.execute("INSERT INTO fresh_turns(event) VALUES(?)", (event,))
 
 
-def consume(path: Path, event: str) -> None:
-    """Only the local owner can bind a synthetic receipt to a preflighted provider."""
+def consume(path: Path, event: str, *, route: tuple[str, Path] | None = None) -> None:
+    """Bind an owner-preflighted session to its attempted event and optional route."""
     spec = fields(
         setup.private_json(path),
         {
@@ -133,6 +133,8 @@ def consume(path: Path, event: str) -> None:
         and home != Path.home()
         and journal.is_absolute()
     )
+    if route is not None:
+        require((spec["adapter"], journal) == route)
     identity = private_directory_identity(home)
     checked_tool(exe, spec["sha256"])
     _pending(journal, event)

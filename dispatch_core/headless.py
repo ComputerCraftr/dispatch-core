@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-"""Deliver an approved receipt to a restricted headless local Codex turn."""
+"""Deliver an approved receipt to an owner-selected headless backend."""
 
 from __future__ import annotations
 
@@ -15,8 +15,8 @@ from uuid import UUID
 
 from verified_tooling.process.process_group import run_group
 
-from . import agent_profile, setup
-from .approval import advance, approved, require, sha
+from . import agent_profile, database, fresh_receipt, routing, setup
+from .approval import Approval, advance, approved, require, sha
 from .fields import fields, pairs
 from .host_lease.runtime import private_directory_identity
 from .trusted import checked_tool
@@ -155,25 +155,73 @@ def _execute(
     )
 
 
+def _validate(settings: dict[str, object]) -> None:
+    require(isinstance(settings.get("root"), str))
+    if "backends" not in settings:
+        fields(settings, {"root", "executable", "executable_sha256"})
+        return
+    choices = settings["backends"]
+    require(isinstance(choices, dict))
+    mapping = cast(dict[str, object], choices)
+    routing.lanes(list(mapping))
+    require(
+        all(
+            v in ("codex-exec", "agy-hosted", "opencode-loopback")
+            for v in mapping.values()
+        )
+    )
+    keys = {"root", "backends"}
+    if "codex-exec" in mapping.values():
+        keys.update(("executable", "executable_sha256"))
+    fields(settings, keys)
+
+
+def _backend(settings: dict[str, object], item: Approval) -> str:
+    if "backends" not in settings:
+        return "codex-exec"
+    mapping = cast(dict[str, object], settings["backends"])
+    with database.transaction(item.journal) as db:
+        (lane,) = db.execute(
+            "SELECT lane FROM routes WHERE task=? AND ticket=?",
+            (item.task, item.ticket),
+        ).fetchone()
+    selected = mapping.get(lane)
+    require(isinstance(selected, str))
+    return cast(str, selected)
+
+
 def consume(config: Path, event: str) -> None:
     """Verify one attempted receipt, run the constrained turn, and commit its callback."""
     require(re.fullmatch(r"[0-9a-f]{64}", event) is not None)
-    settings = fields(
-        setup.private_json(config), {"root", "executable", "executable_sha256"}
-    )
-    require(
-        all(
-            isinstance(settings[k], str)
-            for k in ("root", "executable", "executable_sha256")
+    settings = setup.private_json(config)
+    _validate(settings)
+    if "executable" in settings:
+        require(
+            isinstance(settings["executable"], str)
+            and isinstance(settings["executable_sha256"], str)
         )
-    )
-    root, exe = Path(settings["root"]), Path(settings["executable"])
+        checked_tool(
+            Path(str(settings["executable"])), str(settings["executable_sha256"])
+        )
+    root = Path(str(settings["root"]))
     require(root.resolve(strict=True) == root)
     private_directory_identity(root)
-    checked_tool(exe, settings["executable_sha256"])
     item = approved(config, config.parent / "approved" / f"{event}.json", submit=False)
     require(item.event == event and type(item.passed) is bool)
     initial = item.verify()
+    selected = _backend(settings, item)
+    if selected != "codex-exec":
+        folder = config.parent / "preflights"
+        private_directory_identity(folder)
+        profile = folder / f"{event}.json"
+        require(item.journal == root / "dispatch.sqlite")
+        fresh_receipt.consume(profile, event, route=(selected, item.journal))
+        require(setup.private_json(config) == settings and item.verify() == initial)
+        require(_backend(settings, item) == selected)
+        advance(config, item)
+        return
+    exe = Path(str(settings["executable"]))
+    checked_tool(exe, str(settings["executable_sha256"]))
     _private_dir(root / "events")
     directory = root / "events" / event
     directory.mkdir(mode=0o700)
@@ -219,7 +267,11 @@ def consume(config: Path, event: str) -> None:
         thread, message = _proof(raw, ack, event)
         data.update(thread=thread, message_id=message, turn_completed=True)
         persist()
-        checked_tool(exe, settings["executable_sha256"])
+        checked_tool(exe, str(settings["executable_sha256"]))
+        require(
+            setup.private_json(config) == settings
+            and _backend(settings, item) == selected
+        )
         require(item.verify() == initial)
         advance(config, item)
         data["accepted"] = True

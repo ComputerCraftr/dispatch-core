@@ -142,3 +142,26 @@ before printing the ACK. A stale approval, ambiguous exit, changed config,
 tool action or reused session leaves the notification unconsumed. Inspect
 the journal before any operator reconciliation. This check never credits
 a production task or advances the continuation ledger.
+
+## Approved continuation routing
+
+On the receiving host, keep the wake consumer set to
+`dispatch_core.headless` and use the same private configuration path for
+`continuation_config`. The legacy Codex configuration is unchanged. To
+select by approved lane, add a `backends` object mapping lane names to
+`codex-exec`, `opencode-loopback` or `agy-hosted`. Include the two Codex
+executable fields only when selecting Codex. Unmapped lanes are held.
+Only the recorded task and generation select the lane.
+
+A fresh backend additionally requires the owner-approved receipt profile
+above at `preflights/<event>.json` beside the configuration in a private
+0700 directory. Bind the exact event, adapter and journal. Keep the
+five-minute preflight, dedicated home and separate hosted consent. No model
+or command comes from a job. The fresh provider receives only the synthetic
+acknowledgement instruction and opaque event ID. It never chooses a successor.
+
+The callback verifies the current approval and receipt, commits the fresh
+session and transcript digest, rechecks the route and records the outcome
+before returning the ACK. Only consumed qualifying outcomes can release an
+approved successor. Reconcile interrupted attempts separately. Never replay
+a provider transcript to acknowledge a different notification.
