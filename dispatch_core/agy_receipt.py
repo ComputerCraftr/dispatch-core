@@ -18,6 +18,29 @@ from uuid import UUID
 
 from .fields import fields, pairs
 
+# Only for the synthetic receipt role. Never read the interactive agent settings.
+# https://antigravity.google/docs/permissions/?tab=cli
+RECEIPT_SETTINGS = json.dumps(
+    {
+        "agentMode": "",
+        "toolPermission": "request-review",
+        "permissions": {
+            "deny": [
+                "command(*)",
+                "unsandboxed(*)",
+                "read_file(*)",
+                "write_file(*)",
+                "read_url(*)",
+                "execute_url(*)",
+                "download_url(*)",
+                "mcp(*)",
+            ]
+        },
+    },
+    sort_keys=True,
+    separators=(",", ":"),
+)
+
 
 @dataclass(frozen=True)
 class FreshPrint:
@@ -45,6 +68,8 @@ class FreshPrint:
             "--no-server",
             "--sandbox",
             "--disable-slash-commands",
+            "--settings",
+            RECEIPT_SETTINGS,
             "--output-format",
             "stream-json",
             "--print-timeout",

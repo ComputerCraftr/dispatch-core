@@ -1,13 +1,33 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Synthetic documented AGY frames, never a model invocation."""
 
+import hashlib
 import json
 import unittest
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from dispatch_core.agy_receipt import FreshPrint
+from dispatch_core.agy_receipt import RECEIPT_SETTINGS, FreshPrint
+
+
+def approve_fixture(root: Path, exe: Path) -> Path:
+    policy = root / "agy-receipt-policy.json"
+    policy.write_text(
+        json.dumps(
+            {
+                "schema": "agy-receipt-deny-v1",
+                "executable": str(exe),
+                "sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
+                "model": None,
+                "settings_sha256": hashlib.sha256(
+                    RECEIPT_SETTINGS.encode()
+                ).hexdigest(),
+            }
+        )
+    )
+    policy.chmod(0o600)
+    return policy
 
 
 class PrintTests(unittest.TestCase):
@@ -70,6 +90,27 @@ class PrintTests(unittest.TestCase):
                 & set(argv)
             )
             self.assertIn("--sandbox", argv)
+            self.assertNotIn("--mode", argv)
+            self.assertEqual(argv.count("--settings"), 1)
+            self.assertEqual(
+                json.loads(argv[argv.index("--settings") + 1]),
+                {
+                    "agentMode": "",
+                    "toolPermission": "request-review",
+                    "permissions": {
+                        "deny": [
+                            "command(*)",
+                            "unsandboxed(*)",
+                            "read_file(*)",
+                            "write_file(*)",
+                            "read_url(*)",
+                            "execute_url(*)",
+                            "download_url(*)",
+                            "mcp(*)",
+                        ]
+                    },
+                },
+            )
             if setting:
                 self.assertEqual(argv[argv.index("--model") + 1], setting["model"])
             else:

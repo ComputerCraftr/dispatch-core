@@ -8,15 +8,17 @@ import sys
 import tempfile
 import time
 import unittest
+from itertools import count
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import test_agy_receipt
 import test_opencode_receipt
 from wake_fixture import copied_consumer
 
-from dispatch_core import database, notifications, wake
-from dispatch_core.agy_receipt import FreshPrint
+from dispatch_core import database, fresh_receipt, notifications, wake
+from dispatch_core.agy_receipt import RECEIPT_SETTINGS, FreshPrint
 from dispatch_core.opencode_receipt import FreshTurn
 from dispatch_core.worker import Worker
 
@@ -37,6 +39,7 @@ class FreshWakeTests(unittest.TestCase):
         shutil.copyfile(Path(__file__).with_name("receipt_fixture.py"), self.exe)
         self.exe.chmod(0o700)
         worker = Worker(self.root, {"synthetic": lambda data, claim: data})
+        self.worker = worker
         worker.enqueue("fixture", "synthetic", b"public canary")
         self.assertIsNotNone(worker.run_once())
         self.db = self.root / "dispatch.sqlite"
@@ -69,7 +72,7 @@ class FreshWakeTests(unittest.TestCase):
         )
 
     def deliver(self, raw: bytes, expected: str = "consumed") -> None:
-        (self.home / "synthetic").write_bytes(raw)
+        (self.home.parent / "synthetic").write_bytes(raw)
         save(self.profile, self.spec)
         self.assertEqual(wake.consume_once(self.config), expected)
         self.assertEqual(wake.consume_once(self.config), "idle")
@@ -88,6 +91,7 @@ class FreshWakeTests(unittest.TestCase):
                 self.assertEqual(len(digest), 64)
 
     def agy(self) -> bytes:
+        test_agy_receipt.approve_fixture(self.root, self.exe)
         self.spec.update(adapter="agy-hosted", preflight=dict(model=None, aliases=[]))
         example = test_agy_receipt.PrintTests()
         example.setUp()
@@ -97,6 +101,85 @@ class FreshWakeTests(unittest.TestCase):
 
     def test_hosted_protocol(self) -> None:
         self.deliver(self.agy())
+
+    def attempt(self) -> None:
+        with database.transaction(self.db) as db:
+            item = notifications.all_items(db)[-1]
+            notifications.attempt(db, item)
+        save(self.profile, self.spec | {"event": item.event})
+        fresh_receipt.consume(self.profile, item.event)
+
+    def test_unapproved_session_never_invokes_client(self) -> None:
+        self.agy()
+        policy = self.root / "agy-receipt-policy.json"
+        profile = json.loads(policy.read_bytes())
+        cwd = self.home / "dispatch-empty"
+        sequence = count()
+        with patch.object(fresh_receipt, "_run") as launch:
+
+            def rejected() -> None:
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    self.attempt()
+                launch.assert_not_called()
+                cwd.rmdir()
+                self.worker.enqueue(str(next(sequence)), "synthetic", b"fixture")
+                self.assertIsNotNone(self.worker.run_once())
+
+            reduced = RECEIPT_SETTINGS.replace('"download_url(*)",', "")
+            self.assertNotEqual(reduced, RECEIPT_SETTINGS)
+            policy.unlink()
+            rejected()
+            for field, value in (
+                ("settings_sha256", hashlib.sha256(reduced.encode()).hexdigest()),
+                ("settings_sha256", "0" * 64),
+                ("model", "other"),
+                ("sha256", "f" * 64),
+                ("executable", "/other"),
+                ("agentMode", "auto"),
+                ("allow", ["command(*)"]),
+            ):
+                with self.subTest(field=field):
+                    save(policy, profile | {field: value})
+                    rejected()
+            save(policy, profile)
+            policy.chmod(0o644)
+            rejected()
+            policy.chmod(0o600)
+            self.spec["preflight"]["settings"] = {"agentMode": "auto"}
+            rejected()
+            del self.spec["preflight"]["settings"]
+            (self.home / ".gemini").mkdir()
+            rejected()
+
+    def test_policy_revocation_rejects_terminal(self) -> None:
+        raw = self.agy()
+
+        def revoke(*args: object) -> bytes:
+            (self.root / "agy-receipt-policy.json").unlink()
+            return raw
+
+        with (
+            patch.object(fresh_receipt, "_run", side_effect=revoke),
+            self.assertRaises(FileNotFoundError),
+        ):
+            self.attempt()
+
+    def test_no_inherited_tool_environment(self) -> None:
+        self.agy()
+        with (
+            patch.object(fresh_receipt, "run_group", return_value=1) as group,
+            self.assertRaises(ValueError),
+        ):
+            self.attempt()
+        self.assertEqual(
+            group.call_args.kwargs["env"],
+            {
+                "HOME": str(self.home),
+                "PATH": "/usr/bin:/bin",
+                "LANG": "C",
+                "XDG_CONFIG_HOME": str(self.home / ".config"),
+            },
+        )
 
     def test_other_event_stays_attempted(self) -> None:
         self.deliver(self.agy().replace(self.event.encode(), b"f" * 64), "ambiguous")

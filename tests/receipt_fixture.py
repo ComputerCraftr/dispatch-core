@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 if __name__ == "__main__":
-    raw = (Path.home() / "synthetic").read_bytes()
+    raw = (Path.home().parent / "synthetic").read_bytes()
     if "--session" in sys.argv:
         session = sys.argv[sys.argv.index("--session") + 1]
         raw = raw.replace(b"ses_" + b"0" * 26, session.encode("ascii"))

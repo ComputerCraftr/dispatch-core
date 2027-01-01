@@ -47,6 +47,7 @@ class BackendTests(unittest.TestCase):
             "checked_at": int(time.time()),
         }
         if backend == "agy-hosted":
+            test_agy_receipt.approve_fixture(f.root, exe)
             example = test_agy_receipt.PrintTests()
             example.setUp()
             self.spec["preflight"] = {"model": None, "aliases": []}
@@ -75,7 +76,7 @@ class BackendTests(unittest.TestCase):
                 "config_sha256": routing.digest(path.read_bytes()),
             }
             raw = local.transcript()
-        (home / "synthetic").write_bytes(raw)
+        (home.parent / "synthetic").write_bytes(raw)
         cfg = setup.private_json(f.wake)
         python = (
             [sys.executable, "-IB"]
@@ -135,8 +136,13 @@ class BackendTests(unittest.TestCase):
 
     def test_wrong_event_transcript_cannot_advance(self) -> None:
         self.prepare("agy-hosted")
-        path = self.home / "synthetic"
+        path = self.home.parent / "synthetic"
         path.write_bytes(path.read_bytes().replace(self.event.encode(), b"0" * 64))
+        self.check("ambiguous", False)
+
+    def test_missing_local_policy_cannot_advance(self) -> None:
+        self.prepare("agy-hosted")
+        (self.fixture.root / "agy-receipt-policy.json").unlink()
         self.check("ambiguous", False)
 
     def test_unmapped_lane_has_no_default(self) -> None:

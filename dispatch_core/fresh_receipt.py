@@ -16,7 +16,7 @@ from typing import Any
 from verified_tooling.process.process_group import run_group
 
 from . import database, setup
-from .agy_receipt import FreshPrint
+from .agy_receipt import RECEIPT_SETTINGS, FreshPrint
 from .fields import fields, strings
 from .host_lease.runtime import private_directory_identity
 from .opencode_receipt import FreshTurn
@@ -57,6 +57,26 @@ def _run(argv: list[str], cwd: Path, home: Path) -> bytes:
         return out.read(65536)
 
 
+def _check_agy_policy(spec: dict[str, Any], turn: FreshPrint, argv: list[str]) -> None:
+    """Pin the local operator decision separately from the event and transcript."""
+    folder = Path(spec["journal"]).parent
+    private_directory_identity(folder)
+    profile = setup.private_json(folder / "agy-receipt-policy.json")
+    require(
+        profile
+        == {
+            "schema": "agy-receipt-deny-v1",
+            "executable": spec["executable"],
+            "sha256": spec["sha256"],
+            "model": turn.model,
+            "settings_sha256": hashlib.sha256(RECEIPT_SETTINGS.encode()).hexdigest(),
+        }
+        and argv[0] == spec["executable"]
+        and argv.count("--settings") == 1
+        and argv[argv.index("--settings") + 1] == RECEIPT_SETTINGS
+    )
+
+
 def _launch(
     spec: dict[str, Any], exe: Path, cwd: Path, home: Path, event: str
 ) -> tuple[str, bytes]:
@@ -64,7 +84,11 @@ def _launch(
         metadata = fields(spec["preflight"], {"aliases", "model"})
         turn = FreshPrint(event, cwd, metadata["model"])
         argv = turn.argv(exe, strings(metadata["aliases"]))
+        require(list(home.iterdir()) == [cwd] and not any(cwd.iterdir()))
+        _check_agy_policy(spec, turn, argv)
         raw = _run(argv, cwd, home)
+        _check_agy_policy(spec, turn, argv)
+        require(not any(cwd.iterdir()))
         return turn.verify(0, raw), raw
     require(spec["adapter"] == "opencode-loopback")
     metadata = fields(
