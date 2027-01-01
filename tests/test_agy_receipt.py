@@ -126,7 +126,7 @@ class PrintTests(unittest.TestCase):
             "[]",
             {},
             [None],
-            [{}],
+            [dict[str, object]()],
             [""],
             ["run_command"],
             ["write_to_file", "read_url"],
