@@ -136,7 +136,8 @@ class PortableEnrollmentTests(unittest.TestCase):
             next_release = "9" * 64
             updated = workloads.release_contract(old, {"reviewed_history": True})
             del updated["executor"]
-            incoming = report | dict(release=next_release, reviewed_history=True)
+            incoming = report.copy()
+            incoming.update(release=next_release, reviewed_history=True)
             del incoming["shell"]
             for previous in ("8" * 64, release):
                 rule = dict(
