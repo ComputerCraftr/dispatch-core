@@ -379,14 +379,15 @@ class PortableRenewalTests(unittest.TestCase):
         workloads.portable_scope(first, second)
         self.assertTrue(ceiling.eligible(second))
         self.assertFalse(ceiling.eligible(second | {"attachment": "sha256-bytes-v1"}))
-        for edit in (
+        edits: tuple[dict[str, object], ...] = (
             dict(features=[]),
             dict(selectors={"lib": ["other"]}),
             dict(rust="1.91.0"),
             dict(lock_sha256="2" * 64),
             dict(pin="c" * 40),
             dict(lib_prefix="other::"),
-        ):
+        )
+        for edit in edits:
             with self.assertRaises(ValueError):
                 workloads.portable_scope(first, contract(declared | edit))
         for delta in ({"caps": caps | {"cpu": 4}}, {"capability": "other-v1"}):
