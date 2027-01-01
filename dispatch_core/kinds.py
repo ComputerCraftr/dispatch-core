@@ -50,6 +50,19 @@ def _arm(config: Path, record: dict[str, object], parent_id: str) -> str:
     return task
 
 
+def _reviewed_range(local: dict[str, object], binding: str) -> bool:
+    from verified_tooling.git_support.portable_check import templates
+
+    manifest = setup.private_json(Path(str(local["contract"])))
+    producer, _ = templates("DISPATCH_PARAMETERS_FILE")
+    return (
+        manifest.get("source_mode") == "verified-history"
+        and workloads.fingerprint(manifest) == binding
+        and local.get("source_argv") == producer["source_argv"]
+        and workloads.reviewed_history(manifest)
+    )
+
+
 def submit(
     config: Path,
     lane: str,
@@ -91,7 +104,10 @@ def submit(
             raise ValueError("source selection not authorized")
         identity = setup.run_tool([*argv, "verify", source_id], home=Path.home())
         previous = fields(json.loads(identity, object_pairs_hook=pairs), set(ids))
-        if previous["source"] != source_id or previous["pin"] != ids["pin"]:
+        if previous["source"] != source_id or (
+            previous["pin"] != ids["pin"]
+            and not _reviewed_range(raw, policy["binding"])
+        ):
             raise ValueError("unverified source or incompatible pin")
         ids = previous
     parameters = {**ids, **caps}

@@ -225,7 +225,12 @@ def staged_producer(
         != workloads.fingerprint(expected)
     ):
         raise ValueError("wrong pending workload")
-    workloads.portable_scope(old, expected, project=Path(str(prior["project"])))
+    workloads.portable_scope(
+        old,
+        expected,
+        project=Path(str(prior["project"])),
+        allow_history=rules.get("reviewed_history") is True,
+    )
     fresh = _materialize(prior, expected, producer=True)
     if current != prior and current != fresh:
         raise ValueError("producer changed before staging")
@@ -438,6 +443,35 @@ def _local_project(producer: dict[str, object]) -> Path | None:
     return Path(path) if isinstance(path, str) else None
 
 
+def _renewal_report(
+    value: object, policy: dict[str, Any], previous: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    report_fields = {"peer", "release", "project", "runtime", "package"}
+    if policy.get("reviewed_history") is True:
+        report_fields.add("reviewed_history")
+    legacy_templates = policy["templates"] == "authenticated-legacy-v1"
+    report = fields(
+        value,
+        report_fields | ({"templates"} if legacy_templates else set()),
+    )
+    if (
+        policy.get("reviewed_history") is True
+        and report.pop("reviewed_history") is not True
+    ):
+        raise ValueError("worker did not approve public history")
+    checked_policy = policy
+    if legacy_templates:
+        templates = fields(report.pop("templates"), {"argv", "validator"})
+        if not workloads.separate_repo(
+            templates,
+            workloads.contract_inputs(previous["inputs"]),
+            local=False,
+        ):
+            raise ValueError("invalid authenticated legacy templates")
+        checked_policy = policy | {"templates": templates}
+    return report, checked_policy
+
+
 def _registered_response(
     journal: Path,
     peer: str,
@@ -481,22 +515,7 @@ def _registered_response(
             value,
         )
     else:
-        report_fields = {"peer", "release", "project", "runtime", "package"}
-        legacy_templates = policy["templates"] == "authenticated-legacy-v1"
-        report = fields(
-            value,
-            report_fields | ({"templates"} if legacy_templates else set()),
-        )
-        checked_policy = policy
-        if legacy_templates:
-            templates = fields(report.pop("templates"), {"argv", "validator"})
-            if not workloads.separate_repo(
-                templates,
-                workloads.contract_inputs(previous["inputs"]),
-                local=False,
-            ):
-                raise ValueError("invalid authenticated legacy templates")
-            checked_policy = policy | {"templates": templates}
+        report, checked_policy = _renewal_report(value, policy, previous)
         producer = setup.private_json(Path(str(trusted["producer"])))
         if producer["contract_sha256"] != workloads.fingerprint(previous):
             raise ValueError("unbound producer")
@@ -632,6 +651,27 @@ def preview_profile(config: Path, lane: str) -> bytes:
     return routing.encode(profile)
 
 
+def _history_permission(
+    cfg: dict[str, object],
+    lane: str,
+    previous: dict[str, Any],
+    refresh: bool,
+    report: dict[str, Any],
+) -> bool:
+    history = cfg.get("verified_history_lanes", [])
+    permit = (
+        not refresh
+        and "source_mode" not in previous
+        and history != []
+        and lane in routing.lanes(history)
+    )
+    if permit:
+        if not workloads.reviewed_history(previous):
+            raise ValueError("unapproved portable history")
+        report["reviewed_history"] = True
+    return permit
+
+
 def renew(config: Path, lane: str, *, refresh: bool = False) -> None:
     """Update only an explicitly enabled installed worker target while drained."""
     cfg = setup.private_json(config)
@@ -674,7 +714,7 @@ def renew(config: Path, lane: str, *, refresh: bool = False) -> None:
     if project.resolve(strict=True) != project or not project.is_dir():
         raise ValueError("invalid project")
     package = local["argv"][3].split(".")[0]
-    report = dict(
+    report: dict[str, Any] = dict(
         peer=cfg["local_pin"],
         release=workloads.installed_digest("dispatch_core"),
         project=routing.digest(str(project).encode()),
@@ -686,6 +726,7 @@ def renew(config: Path, lane: str, *, refresh: bool = False) -> None:
         templates, workloads.contract_inputs(previous["inputs"])
     ):
         report["templates"] = templates
+    permit = _history_permission(cfg, lane, previous, refresh, report)
     contract = (
         _exchange(config, lane, report, local["contract_sha256"])
         if refresh
@@ -707,7 +748,7 @@ def renew(config: Path, lane: str, *, refresh: bool = False) -> None:
         or old["anchor"] != new["anchor"]
     ):
         raise ValueError("wrong renewal authority")
-    workloads.portable_scope(previous, contract, project=project)
+    workloads.portable_scope(previous, contract, project=project, allow_history=permit)
     targets[lane] = _materialize(local, contract, producer=False)
     if routing.encode(setup.private_json(worker)) != before:
         raise ValueError("worker settings changed")

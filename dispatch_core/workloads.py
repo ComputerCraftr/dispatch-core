@@ -249,12 +249,35 @@ def _check_templates(
         raise ValueError("executor packages differ")
 
 
+def reviewed_history(previous: dict[str, Any]) -> bool:
+    """Limit cross-pin history to the installed public test adapter."""
+    if previous["capability"] != "portable-check-v1" or "attachment" in previous:
+        return False
+    from verified_tooling.git_support.portable_check import verify_selection
+
+    declaration = contract_inputs(previous["inputs"])["selection"]
+    verify_selection(declaration, previous["caps"], False)
+    selection = json.loads(declaration)
+    return selection.get("inventory_mode") == "source-v2" and selection["driver"] in (
+        "cargo",
+        "unittest",
+    )
+
+
 def portable_scope(
-    previous: dict[str, Any], successor: dict[str, Any], *, project: Path | None = None
+    previous: dict[str, Any],
+    successor: dict[str, Any],
+    *,
+    project: Path | None = None,
+    allow_history: bool = False,
 ) -> None:
     """An inventory renewal cannot add modules, alter budgets or replace a driver."""
     if previous["capability"] != "portable-check-v1":
         return
+    if allow_history and "source_mode" not in previous:
+        if not reviewed_history(previous) or previous["inputs"] != successor["inputs"]:
+            raise ValueError("unapproved history transition")
+        previous = previous | {"source_mode": "verified-history"}
     for key in (
         "capability",
         "lane",
@@ -329,6 +352,15 @@ def _verify_ceiling(
 
 def release_contract(old: dict[str, Any], rules: dict[str, Any]) -> dict[str, Any]:
     expected = old | {"revision": old["revision"] + 1}
+    if "reviewed_history" in rules:
+        if (
+            rules["reviewed_history"] is not True
+            or "reviewed_pin" in rules
+            or "source_mode" in old
+            or not reviewed_history(old)
+        ):
+            raise ValueError("invalid history predecessor")
+        return expected | {"source_mode": "verified-history"}
     if "reviewed_pin" not in rules:
         return expected
     pin = rules["reviewed_pin"]
@@ -355,7 +387,9 @@ def renewal_fields(policy: dict[str, Any]) -> dict[str, Any]:
     keys = {"peer", "previous_package", "package", "release", "templates", "contract"}
     if "previous_release" in policy:
         keys.add("previous_release")
-        if "reviewed_pin" in policy:
+        if "reviewed_history" in policy:
+            keys.add("reviewed_history")
+        elif "reviewed_pin" in policy:
             keys.add("reviewed_pin")
     return fields(policy, keys)
 
@@ -466,7 +500,9 @@ def verify_renewal(
 
     if identity(rules["previous_package"]) != old["executor"]:
         raise ValueError("previous executor mismatch")
-    portable_scope(old, new, project=project)
+    portable_scope(
+        old, new, project=project, allow_history=rules.get("reviewed_history") is True
+    )
     return {**new, "executor": identity(rules["package"])}
 
 

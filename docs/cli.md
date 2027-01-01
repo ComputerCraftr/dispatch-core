@@ -234,7 +234,9 @@ By default the operator adapter resolves the current revision. Only contracts
 with `source_mode` set to `verified-history` accept an additional
 `--source-id <40 lowercase hex digits>`. The producer first checks the
 current clean source, then asks the same trusted verifier to establish the
-requested published identity. Its tooling pin must match the current pin.
+requested published identity. Its tooling pin must match the current pin unless the installed
+public portable verifier independently authenticates both pins inside the
+same reviewed source-v2 range.
 Enable this mode only for adapters that enforce approved ancestry and
 publication. Commands, paths and caps remain fixed.
 
@@ -403,7 +405,7 @@ confirms durable review intake only. Extraction refuses an existing output
 path. Neither operation creates a ref, runs submitted code, updates a
 worktree, satisfies a test gate or authorizes publication.
 
-### Renewing a portable unittest profile
+### Renewing a public portable profile
 
 For a drained portable installation retain the initial target and contract.
 Move its lane from the worker's first-use `portable_enrollments` map to
@@ -422,6 +424,19 @@ The original tooling pin must precede or equal the source pin, which must
 precede or equal the upper bound on the authenticated main history.
 The receipt binds the new exact count and ID digest. This renewal cannot
 change module names, driver, dependency, budgets or source permissions.
+
+For Cargo the same published range applies to a locked recipe. Keep the
+features, toolchain, lock digest, limits and exact selectors unchanged.
+The worker checks each selected name against the compiled target listing
+and the execution receipt. A new HEAD needs no replacement profile.
+
+Historical selection requires separate explicit permission. During a
+drained release upgrade with unchanged tooling, the receiver may set
+`reviewed_history` to true and `source_mode` to `verified-history` in the
+successor contract. The worker must independently list the lane in
+`verified_history_lanes` before registration. Only an unchanged public
+source-v2 test recipe qualifies. A pin increase cannot accompany this
+transition. Private attachments and current-only lanes remain excluded.
 
 ### Private installed-wheel profiles
 

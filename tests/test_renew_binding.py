@@ -85,6 +85,46 @@ class RenewalTests(unittest.TestCase):
             }
         )
 
+    def test_public_history_requires_explicit_unchanged_release_scope(self) -> None:
+        from dispatch_core import routing, workloads
+        from verified_tooling.git_support.portable_check import templates
+
+        _, worker = templates("DISPATCH_PARAMETERS_FILE")
+        self.templates = dict(worker)
+        self.old.update(
+            capability="portable-check-v1",
+            executor=self.executor(self.report["package"]),
+        )
+        self.old["inputs"]["selection"] = routing.encode(
+            dict(
+                driver="cargo",
+                caps=self.old["caps"],
+                rust="1.90.0",
+                features=[],
+                lock_sha256="a" * 64,
+                selectors={"lib": ["case"]},
+                lib_prefix="module::",
+                inventory_mode="source-v2",
+                pin="1" * 40,
+                approved_pin="2" * 40,
+                tooling_origin="https://github.com/example/tooling.git",
+            )
+        ).decode()
+        expected = workloads.release_contract(self.old, {"reviewed_history": True})
+        contract = {key: value for key, value in expected.items() if key != "executor"}
+        rules = self.policy | dict(
+            previous_release="c" * 64,
+            previous_package=self.report["package"],
+            templates=self.templates,
+            reviewed_history=True,
+            contract=contract,
+        )
+        peer = self.report["peer"]
+        self.assertEqual(verify_renewal(self.old, rules, self.report, peer), expected)
+        del rules["reviewed_history"]
+        with self.assertRaises(ValueError):
+            verify_renewal(self.old, rules, self.report, peer)
+
     def test_bounded_selection_inventory(self) -> None:
         exact = {"selection": "a" * 4096}
         self.assertEqual(contract_inputs(exact), exact)
@@ -378,6 +418,25 @@ class PortableRenewalTests(unittest.TestCase):
         first, second = contract(selection), contract(declared)
         workloads.portable_scope(first, second)
         self.assertTrue(ceiling.eligible(second))
+        reviewed = second | {"revision": 1}
+        history = workloads.release_contract(reviewed, {"reviewed_history": True})
+        with self.assertRaises(ValueError):
+            workloads.portable_scope(reviewed, history)
+        workloads.portable_scope(reviewed, history, allow_history=True)
+        for refused in (first, history, reviewed | {"attachment": "sha256-bytes-v1"}):
+            with self.assertRaises(ValueError):
+                workloads.release_contract(
+                    refused | {"revision": 1}, {"reviewed_history": True}
+                )
+        with self.assertRaises(ValueError):
+            workloads.release_contract(
+                reviewed, {"reviewed_history": True, "reviewed_pin": "e" * 40}
+            )
+        with self.assertRaises(ValueError):
+            workloads.portable_scope(
+                reviewed, history | {"inputs": first["inputs"]}, allow_history=True
+            )
+
         self.assertFalse(ceiling.eligible(second | {"attachment": "sha256-bytes-v1"}))
         edits: tuple[dict[str, object], ...] = (
             dict(features=[]),
