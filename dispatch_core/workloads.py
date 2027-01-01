@@ -12,17 +12,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
-from verified_tooling.git_support import portable_profile
-from verified_tooling.git_support.portable_profile import (
-    portable_scope as portable_scope,
-)
-from verified_tooling.git_support.portable_profile import (
-    release_contract as release_contract,
-)
-from verified_tooling.git_support.portable_profile import (
-    reviewed_history as reviewed_history,
-)
-
 from . import setup
 from .fields import arguments, fields, strings
 from .trusted import checked_input_tool
@@ -259,6 +248,36 @@ def _check_templates(
         raise ValueError("executor packages differ")
 
 
+def release_contract(old: dict[str, Any], rules: dict[str, Any]) -> dict[str, Any]:
+    """Keep the public upgrade API available with the pinned adapter installed."""
+    from verified_tooling.git_support.portable_profile import release_contract as renew
+
+    return renew(old, rules)
+
+
+def reviewed_history(previous: dict[str, Any]) -> bool:
+    from verified_tooling.git_support.portable_profile import (
+        reviewed_history as reviewed,
+    )
+
+    return reviewed(previous)
+
+
+def portable_scope(
+    previous: dict[str, Any],
+    successor: dict[str, Any],
+    *,
+    project: Path | None = None,
+    allow_history: bool = False,
+) -> None:
+    if previous["capability"] == "portable-check-v1":
+        from verified_tooling.git_support.portable_profile import (
+            portable_scope as check,
+        )
+
+        check(previous, successor, project=project, allow_history=allow_history)
+
+
 def renewal_fields(policy: dict[str, Any]) -> dict[str, Any]:
     keys = {"peer", "previous_package", "package", "release", "templates", "contract"}
     if "previous_release" in policy:
@@ -335,6 +354,8 @@ def accepts_request(local: dict[str, Any], *, producer: bool) -> bool:
         return True
     if local.get("capability") != "portable-check-v1":
         return False
+    from verified_tooling.git_support import portable_profile
+
     variable = "DISPATCH_PARAMETERS_FILE"
     if producer:
         return portable_profile.producer_matches(local.get("source_argv"), variable)
@@ -389,6 +410,11 @@ def verify_renewal(
     templates = fields(rules["templates"], {"argv", "validator"})
     validate_inputs(old["capability"], old_inputs, new_inputs)
     if not separate_repo(templates, old_inputs, local=False):
+        if old["capability"] != "opaque-runner-v1" and set(old_inputs) == {
+            "origin",
+            "anchor",
+        }:
+            raise ValueError("missing legacy source policy")
         _check_templates(templates, old_inputs, new_inputs)
 
     def identity(package: str) -> str:
