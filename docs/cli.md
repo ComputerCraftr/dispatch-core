@@ -462,3 +462,31 @@ and a flat directory of pinned wheel archives. Keep both read-only.
 No wheel is published. The worker must verify both archives and the
 guarded test results before retiring scratch. A successful profile
 preview does not qualify a build or prove host isolation.
+
+### Require X25519MLKEM768 on a managed mailbox service
+
+Both hosts must use a Python build linked to OpenSSL 3.5 or newer with
+the hybrid group enabled. Test the installed pair with disposable peer
+certificates before enabling it. While drained, set
+`"required_tls_group": "X25519MLKEM768"` in the private poller and
+receiver settings, then use the normal stopped-service installer. Omission
+retains platform negotiation. A present but unknown name is refused.
+Do not assume older releases enforce this setting.
+
+The installer writes a fixed owner-only `dispatch-openssl.cnf` into
+service state, records its hash and sets OPENSSL_CONF in the clean
+runit or launchd environment before Python starts. No path or configuration
+text comes from the peer. Keep this file protected like the launch script.
+The profile restricts OpenSSL to TLS 1.3 and the single named group.
+The transport checks the profile and rejects initialization unless an
+in-memory classical-only peer fails group negotiation. A strict standalone
+sender also needs the approved file in OPENSSL_CONF at process startup.
+Never load an untrusted OpenSSL configuration. Routed job commands do
+not inherit the service's OPENSSL_CONF.
+
+This policy concerns TLS key establishment only. Pinned certificate
+signatures and the P-256 receipt key remain classical. Do not rotate
+identities or replace old ACKs during this upgrade. Before any new
+identity epoch, agree on versioned trust pins and a distinct receipt
+domain, test isolated peers and downgrade rejection, drain old claims
+and retain verification of committed receipts under the original epoch.

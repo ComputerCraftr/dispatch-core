@@ -215,6 +215,7 @@ def _capture(
             "LC_ALL": "C",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
+    environment.pop("OPENSSL_CONF", None)
     if directory is not None:
         environment.update(
             {"TMPDIR": str(directory), "TMP": str(directory), "TEMP": str(directory)}

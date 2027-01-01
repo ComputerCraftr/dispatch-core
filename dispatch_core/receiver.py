@@ -18,6 +18,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from . import hybrid
 from .cli import enqueue_bound
 from .completion import assignment, completion
 from .fields import fields, pairs, strings
@@ -281,6 +282,7 @@ def serve(config_path: Path) -> None:
     tls.verify_mode = ssl.CERT_REQUIRED
     tls.load_cert_chain(cert, private)
     tls.load_verify_locations(cafile=ca)
+    hybrid.verify(cfg, tls, server=True)
 
     class PeerOnly(socket.socket):
         def accept(self) -> tuple[socket.socket, Any]:

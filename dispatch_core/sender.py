@@ -12,7 +12,7 @@ import ssl
 import stat
 from pathlib import Path
 
-from . import database, outbox, transport
+from . import database, hybrid, outbox, transport
 from .fields import pairs
 from .receipt_keys import derive
 from .receiver import private_address
@@ -83,6 +83,7 @@ def connection(config_path: Path) -> tuple[str, int, ssl.SSLContext, str, bytes]
     context.verify_mode = ssl.CERT_REQUIRED
     context.load_cert_chain(certificate, private)
     context.load_verify_locations(cafile=ca)
+    hybrid.verify(cfg, context, server=False)
     return peer, port, context, str(cfg["peer_pin"]), key
 
 

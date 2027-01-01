@@ -139,6 +139,20 @@ def service_down(service: Path, data: Path, platform: str, supervise: object) ->
         raise ValueError("unsupported platform")
 
 
+def _tls_environment(
+    policy: dict[str, object], state: Path
+) -> tuple[list[str], dict[Path, bytes]]:
+    from . import hybrid
+
+    extra: dict[Path, bytes] = {}
+    environment: list[str] = []
+    if hybrid.required(policy):
+        profile = state / "dispatch-openssl.cnf"
+        extra[profile] = hybrid.PROFILE
+        environment.append("OPENSSL_CONF=" + str(profile))
+    return environment, extra
+
+
 def service_files(
     home: Path,
     platform: str,
@@ -159,12 +173,12 @@ def service_files(
         raise ValueError("service interpreter is outside the selected environment")
     python = final / "bin/python"
     cfg = config / ("receive.json" if platform == "darwin" else "worker.json")
-    reader(cfg)
+    policy = reader(cfg)
     command = [str(python), "-IBu", "-m", "dispatch_core.cli", "--config", str(cfg)]
     if platform == "linux" and (
         (config / "poller.json").exists() or (config / "poller.json").is_symlink()
     ):
-        reader(config / "poller.json")
+        policy = reader(config / "poller.json")
         command = [
             str(python),
             "-IBu",
@@ -175,6 +189,7 @@ def service_files(
         ]
     else:
         command += ["receive"] if platform == "darwin" else ["worker", "--serve"]
+    environment, extra = _tls_environment(policy, state)
     if platform == "darwin":
         from .launchd import template
 
@@ -189,6 +204,7 @@ def service_files(
             "HOME=" + str(home),
             "PATH=/usr/bin:/bin",
             "PYTHONDONTWRITEBYTECODE=1",
+            *environment,
             *command,
         ]
         result = {
@@ -212,12 +228,17 @@ def service_files(
                     root,
                 )
             )
-        return result
+        return result | extra
     run = (
         "#!/bin/sh\numask 077\nexec /usr/bin/env -i "
         + " ".join(
             shlex.quote(arg)
-            for arg in ["HOME=" + str(home), "PATH=/usr/bin:/bin", *command]
+            for arg in [
+                "HOME=" + str(home),
+                "PATH=/usr/bin:/bin",
+                *environment,
+                *command,
+            ]
         )
         + "\n"
     )
@@ -234,7 +255,7 @@ def service_files(
         + service
         + '"\n'
     )
-    result = {service_dir / "run": run.encode()}
+    result = {service_dir / "run": run.encode(), **extra}
     tree = home / "service/dispatch-core"
     desktop_path = config.parent / "autostart/dispatch-core.desktop"
     if tree.exists() or tree.is_symlink():
