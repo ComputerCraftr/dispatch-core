@@ -102,3 +102,43 @@ successor needs a qualified, consumed predecessor and no blocker. The final
 predecessor check, successor binding and queue insertion share one transaction.
 A restart cannot admit a second copy. The service never infers permission to
 run a new revision from a checkout change, an availability notice or a receipt.
+
+## Fresh receipt qualification
+
+Use a dedicated disposable notification journal and a synthetic event for
+this opt-in check. Keep production continuation and existing conversation
+profiles separate. The wake consumer argv is the absolute installed Python
+executable (a private non-symlink copy), followed by
+`-IB -m dispatch_core.fresh_receipt /absolute/owner/profile.json`.
+Allow 120 seconds for wake. The child has a 100-second deadline and 64 KiB
+per output stream. The only prompt content is a fixed instruction and the
+event ID. Run no project tasks through this consumer.
+
+The operator supplies a mode 0600 JSON object with these exact fields.
+
+* `adapter` selects `agy-hosted` or `opencode-loopback`. Hosted access needs
+  explicit independent approval. Neither provider is selected automatically.
+* `executable` and `sha256` pin the canonical installed CLI and its bytes.
+* `event` and `journal` bind the exact synthetic notification and its
+  absolute dispatch.sqlite. Wake must have marked it attempted.
+* `home` is a dedicated, canonical, mode 0700 preflight home with no project
+  data. Each launch creates a new empty `dispatch-empty` within that home.
+  Never reuse it or supply a personal home.
+* `checked_at` is the operator's integer Unix timestamp for the provider
+  preflight. It expires after five minutes.
+* `preflight` records evidence from the trusted host, outside the job.
+  For AGY, supply `aliases` from the local CLI and `model` (null for default).
+  Independently verify the effective endpoint and model before approving.
+  For OpenCode, use `profile` with `provider`, literal loopback `base_url`
+  and optional `model`, plus `sources` from the isolated standalone debug
+  config, `inventory` from that endpoint's /v1/models without redirects,
+  and `config_sha256` for the private .config/opencode/opencode.json.
+  The file must match the single effective config document. Never supply
+  inventory from an event or substitute an external fallback.
+
+The consumer reserves the event before launch, verifies the transcript and
+commits the unique conversation and transcript digest to `fresh_turns`
+before printing the ACK. A stale approval, ambiguous exit, changed config,
+tool action or reused session leaves the notification unconsumed. Inspect
+the journal before any operator reconciliation. This check never credits
+a production task or advances the continuation ledger.
