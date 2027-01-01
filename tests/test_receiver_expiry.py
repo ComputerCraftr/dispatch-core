@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Expiry runs during idle intake and remains confined to configured journals."""
 
+import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -60,3 +62,68 @@ class ReceiverExpiryTests(unittest.TestCase):
         intake.thread.is_alive.return_value = False
         with self.assertRaisesRegex(RuntimeError, "intake stopped"):
             receiver.run_intake(stop, intake, ())
+
+
+class JournalRetirementTests(unittest.TestCase):
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.journal = root / "dispatch.sqlite"
+        self.sidecar = root / "dispatch.sqlite-shm"
+        self.assertEqual(routing.expire(self.journal), 0)
+        with self.sidecar.open("xb") as handle:
+            self.sidecar.unlink()
+            self.retired = os.fstat(handle.fileno())
+        self.assertEqual(self.retired.st_nlink, 0)
+
+    def test_idle_sweep_rechecks_retired_sidecar_then_continues(self) -> None:
+        observations = 0
+
+        def metadata(path: Path) -> os.stat_result:
+            nonlocal observations
+            if path == self.sidecar:
+                observations += 1
+                if observations == 2:
+                    return self.retired
+            return path.stat(follow_symlinks=False)
+
+        stop = MagicMock()
+        stop.wait.side_effect = [False, False, True]
+        intake = MagicMock()
+        intake.thread.is_alive.return_value = True
+        with patch.object(Path, "lstat", metadata):
+            receiver.run_intake(stop, intake, (self.journal,))
+        self.assertEqual(observations, 4)
+        intake.start.assert_called_once()
+        intake.stop.assert_called_once()
+
+    def assert_rejected(self, target: Path, *records: os.stat_result) -> None:
+        pending = list(records)
+
+        def metadata(path: Path) -> os.stat_result:
+            if path == target and pending:
+                return pending.pop(0)
+            return path.stat(follow_symlinks=False)
+
+        with (
+            patch.object(Path, "lstat", metadata),
+            self.assertRaisesRegex(ValueError, "unsafe journal record"),
+        ):
+            routing.expire(self.journal)
+        self.assertFalse(pending)
+
+    def test_recheck_rejects_linked_replacements(self) -> None:
+        other = self.journal.parent / "other"
+        other.touch()
+        for link in (self.sidecar.symlink_to, self.sidecar.hardlink_to):
+            with self.subTest(link=link.__name__):
+                link(other)
+                self.assert_rejected(self.sidecar, self.retired)
+                self.sidecar.unlink()
+                self.assertEqual(routing.expire(self.journal), 0)
+
+    def test_zero_links_never_excuse_unsafe_metadata_or_main_file(self) -> None:
+        foreign = list(self.retired)
+        foreign[stat.ST_UID] += 1
+        self.assert_rejected(self.journal, self.retired)
+        self.assert_rejected(self.sidecar, os.stat_result(foreign))
+        self.assert_rejected(self.sidecar, self.retired, self.retired)

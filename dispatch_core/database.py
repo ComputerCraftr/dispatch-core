@@ -12,6 +12,22 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+def _check_record(entry: Path, *, sidecar: bool) -> None:
+    # SQLite unlinks sidecars on last close. A racing lstat can still
+    # report the retired inode with zero links. Recheck the name once.
+    for attempt in range(2):
+        try:
+            record = entry.lstat()
+        except FileNotFoundError:
+            return
+        if record.st_uid != os.getuid() or not stat.S_ISREG(record.st_mode):
+            raise ValueError("unsafe journal record")
+        if record.st_nlink == 1:
+            return
+        if not sidecar or record.st_nlink != 0 or attempt:
+            raise ValueError("unsafe journal record")
+
+
 @contextmanager
 def transaction(path: Path) -> Generator[sqlite3.Connection]:
     parent = path.parent
@@ -23,17 +39,7 @@ def transaction(path: Path) -> Generator[sqlite3.Connection]:
     ):
         raise ValueError("private journal directory required")
     for suffix in ("", "-wal", "-shm", "-journal"):
-        entry = path.with_name(path.name + suffix)
-        try:
-            record = entry.lstat()
-        except FileNotFoundError:
-            continue
-        if (
-            record.st_uid != os.getuid()
-            or record.st_nlink != 1
-            or not stat.S_ISREG(record.st_mode)
-        ):
-            raise ValueError("unsafe journal record")
+        _check_record(path.with_name(path.name + suffix), sidecar=bool(suffix))
     directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         if not os.path.samestat(meta, os.fstat(directory)):
