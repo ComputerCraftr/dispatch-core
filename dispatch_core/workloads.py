@@ -285,7 +285,7 @@ def portable_scope(
         _verify_ceiling(before, after, old, project)
         return
     if (
-        before["driver"] != "unittest"
+        before["driver"] not in ("unittest", "cargo")
         or "inventory_mode" in before
         or after.get("inventory_mode") != "source-v2"
         or before
@@ -309,7 +309,7 @@ def _verify_ceiling(
 
     if (
         project is None
-        or before["driver"] != "unittest"
+        or before["driver"] not in ("unittest", "cargo")
         or before["approved_pin"] == after.get("approved_pin")
         or fingerprint(before | {"approved_pin": after.get("approved_pin")})
         != fingerprint(after)

@@ -340,3 +340,55 @@ class PortableRenewalTests(unittest.TestCase):
             workloads.portable_scope(second, first)
         with self.assertRaises(ValueError):
             workloads.portable_scope(first, second | {"attachment": "sha256-bytes-v1"})
+
+    def test_published_cargo_reviews_cannot_rewrite_recipe(self) -> None:
+        from dispatch_core import ceiling, routing, workloads
+
+        caps = dict(cpu=1, memory=512, disk=512, timeout=30)
+        selection: dict[str, object] = dict(
+            driver="cargo",
+            rust="1.90.0",
+            features=["reviewed"],
+            selectors={"lib": ["case"]},
+            lib_prefix="module::",
+            lock_sha256="1" * 64,
+            caps=caps,
+            pin="a" * 40,
+        )
+
+        def contract(options: dict[str, object]) -> dict[str, object]:
+            return dict(
+                capability="portable-check-v1",
+                lane="check-v1",
+                caps=caps,
+                priority=1,
+                exclusive=[],
+                inputs=dict(
+                    selection=routing.encode(options).decode(),
+                    origin="https://github.com/example/source.git",
+                    anchor="d" * 40,
+                ),
+            )
+
+        declared = selection | dict(
+            inventory_mode="source-v2",
+            approved_pin="b" * 40,
+            tooling_origin="https://github.com/example/tools.git",
+        )
+        first, second = contract(selection), contract(declared)
+        workloads.portable_scope(first, second)
+        self.assertTrue(ceiling.eligible(second))
+        self.assertFalse(ceiling.eligible(second | {"attachment": "sha256-bytes-v1"}))
+        for edit in (
+            dict(features=[]),
+            dict(selectors={"lib": ["other"]}),
+            dict(rust="1.91.0"),
+            dict(lock_sha256="2" * 64),
+            dict(pin="c" * 40),
+            dict(lib_prefix="other::"),
+        ):
+            with self.assertRaises(ValueError):
+                workloads.portable_scope(first, contract(declared | edit))
+        for delta in ({"caps": caps | {"cpu": 4}}, {"capability": "other-v1"}):
+            with self.assertRaises(ValueError):
+                workloads.portable_scope(first, second | delta)

@@ -74,7 +74,9 @@ def eligible(previous: dict[str, Any]) -> bool:
     selection: dict[str, object] = json.loads(inputs["selection"])
     return (
         selection.get("inventory_mode") == "source-v2"
-        and selection.get("driver") == "unittest"
+        and selection.get("driver") in ("unittest", "cargo")
+        and "role" not in selection
+        and "attachment" not in previous
     )
 
 
