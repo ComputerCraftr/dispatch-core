@@ -9,8 +9,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from dispatch_core import database, renewal, routing, setup, workloads
+from verified_tooling.git_support.portable_check import templates
 
 
 class PortableEnrollmentTests(unittest.TestCase):
@@ -41,6 +43,9 @@ class PortableEnrollmentTests(unittest.TestCase):
                     dependency="PyYAML==6.0.3",
                     expected_count=1,
                     ids_sha256="1" * 64,
+                    inventory_mode="source-v2",
+                    approved_pin="c" * 40,
+                    tooling_origin="https://github.com/example/tools.git",
                 )
             ).decode()
             shell = dict(
@@ -53,7 +58,7 @@ class PortableEnrollmentTests(unittest.TestCase):
                 priority=1,
                 exclusive=[],
             )
-            report = dict(
+            report: dict[str, str | bool] = dict(
                 peer=peer,
                 release=release,
                 package=package,
@@ -83,7 +88,7 @@ class PortableEnrollmentTests(unittest.TestCase):
             )
             handler = renewal.handler(journal, peer, key, "portable-v1", authority)
 
-            def register(value: dict[str, str]) -> bytes:
+            def register(value: dict[str, str | bool]) -> bytes:
                 hello = renewal.HELLO + routing.encode(
                     dict(lane="portable-v1", nonce="e" * 64)
                 )
@@ -91,7 +96,8 @@ class PortableEnrollmentTests(unittest.TestCase):
                 self.assertEqual(
                     challenge[:32], hmac.digest(key, hello + challenge[32:], "sha256")
                 )
-                self.assertEqual(json.loads(challenge[32:])["profile"], shell)
+                if "shell" in value:
+                    self.assertEqual(json.loads(challenge[32:])["profile"], shell)
                 packet = renewal.REGISTER + routing.encode(
                     dict(
                         lane="portable-v1",
@@ -123,6 +129,54 @@ class PortableEnrollmentTests(unittest.TestCase):
                 setup.private_json(root / "producer.json"),
                 setup.private_json(authority.with_suffix(".accepted")),
             )
+
+            active = root / "producer.json"
+            prior = setup.private_json(active)
+            old = json.loads(first)
+            next_release = "9" * 64
+            updated = workloads.release_contract(old, {"reviewed_history": True})
+            del updated["executor"]
+            incoming = report | dict(release=next_release, reviewed_history=True)
+            del incoming["shell"]
+            for previous in ("8" * 64, release):
+                rule = dict(
+                    peer=peer,
+                    release=next_release,
+                    previous_release=previous,
+                    package=package,
+                    previous_package=package,
+                    reviewed_history=True,
+                    templates=templates("DISPATCH_PARAMETERS_FILE")[1],
+                    contract=updated,
+                )
+                target = root / (previous + ".json")
+                setup.publish_file(
+                    target,
+                    routing.encode(
+                        dict(
+                            previous=prior["contract"],
+                            producer=str(authority.with_suffix(".accepted")),
+                            active=str(active),
+                            policy=rule,
+                        )
+                    ),
+                    0o600,
+                )
+                with patch.object(
+                    workloads, "installed_digest", return_value=next_release
+                ):
+                    handler = renewal.handler(journal, peer, key, "portable-v1", target)
+                if previous != release:
+                    with self.assertRaisesRegex(ValueError, "predecessor measurement"):
+                        register(incoming)
+                    self.assertEqual(setup.private_json(active), prior)
+            with self.assertRaises(ValueError):
+                register(incoming | {"reviewed_history": False})
+            second = register(incoming)
+            self.assertEqual(
+                json.loads(second), updated | {"executor": old["executor"]}
+            )
+            self.assertEqual(register(incoming), second)
 
 
 if __name__ == "__main__":

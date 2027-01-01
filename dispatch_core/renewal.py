@@ -535,10 +535,16 @@ def _registered_response(
             revision = previous["revision"]
             if type(revision) is not int:
                 raise ValueError("invalid predecessor revision")
+            prior = report | {"release": policy["previous_release"]}
+            if revision == 1 and previous["capability"] == "portable-check-v1":
+                # Initial enrollment authenticates the shell before binding either endpoint.
+                shell = previous.copy()
+                del shell["producer"], shell["executor"]
+                prior["shell"] = workloads.fingerprint(shell)
             predecessor = (
                 revision,
                 workloads.fingerprint(previous),
-                workloads.fingerprint(report | {"release": policy["previous_release"]}),
+                workloads.fingerprint(prior),
             )
         _record(journal, peer, contract, report, predecessor)
         _pin(authority.with_suffix(".accepted"), routing.encode(fresh))
