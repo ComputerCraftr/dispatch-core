@@ -13,7 +13,7 @@ from typing import Any
 
 import test_agy_receipt
 import test_opencode_receipt
-from wake_fixture import consumer_python
+from wake_fixture import copied_consumer
 
 from dispatch_core import database, notifications, wake
 from dispatch_core.agy_receipt import FreshPrint
@@ -53,7 +53,9 @@ class FreshWakeTests(unittest.TestCase):
         self.config = self.root / "wake.json"
         self.profile = self.root / "profile.json"
         python = (
-            [sys.executable, "-IB"] if sys.flags.isolated else [consumer_python(), "-B"]
+            [sys.executable, "-IB"]
+            if sys.flags.isolated
+            else [copied_consumer(self.root), "-B"]
         )
         save(
             self.config,
