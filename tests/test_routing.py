@@ -677,6 +677,144 @@ class Routes(unittest.TestCase):
                 kinds.submit(self.config, self.lanes[0])
         self.assertFalse(self.request(self.lanes[0]))
 
+    def test_opaque_schema_is_closed(self) -> None:
+        values = dict(
+            subject="9" * 64, request="00ff", cpu=1, memory=10, disk=10, timeout=30
+        )
+        raw = routing.encode(values)
+        self.assertEqual(routing.parameters(raw), raw)
+        edits: tuple[dict[str, object], ...] = (
+            dict(argv=["/bin/sh"]),
+            dict(env={"PATH": "/tmp"}),
+            dict(subject="--help"),
+            dict(request="ff " * 3),
+            dict(request="A0"),
+            dict(request="ff" * 15501),
+            dict(request=""),
+            dict(request="a"),
+            dict(attachment="eA=="),
+            dict(cpu=True),
+            dict(source="a" * 40),
+            dict(request={"shell": "echo"}),
+        )
+        for edit in edits:
+            with self.assertRaises(ValueError):
+                routing.parameters(routing.encode(values | edit))
+
+    @unittest.skipUnless(sys.platform == "linux", "requires verified adoption")
+    def test_opaque_two_local_adapters_blind_claim_and_continue(self) -> None:
+        (self.root / "approved").chmod(0o700)
+        directory = self.root / "kinds"
+        directory.mkdir(mode=0o700)
+        work = self.root / "scratch"
+        work.mkdir(mode=0o700)
+        exe = self.root / "adapter"
+        exe.write_text(
+            "#!/usr/bin/python3\nimport json,os,sys,pathlib\n"
+            "op,mode=sys.argv[2:4]\n"
+            "if mode in ('current','verify'):\n"
+            " print(json.dumps(dict(subject=op*64,request='00ff01')))\n"
+            "else:\n"
+            " assert 'DISPATCH_TEST_SECRET' not in os.environ\n"
+            " p=json.loads(pathlib.Path(os.environ['DISPATCH_PARAMETERS_FILE']).read_bytes())\n"
+            " assert p['subject']==op*64 and p['request']=='00ff01'\n"
+            " b=bytes.fromhex(p['request'])\n"
+            " if mode=='run': print(sum(b) if op=='a' else len(b))\n"
+            " else:\n"
+            "  assert pathlib.Path(sys.argv[4]).read_text().strip()==('256' if op=='a' else '3')\n"
+            "  print(op+'-validated')\n"
+        )
+        exe.chmod(0o700)
+        targets: dict[str, object] = {}
+        for lane, op in zip(self.lanes, ("a", "b"), strict=True):
+            base = ["{runtime}", "{project}", "{operation}"]
+            producer = dict(source_argv=base)
+            executor = dict(
+                argv=[*base, "run"], validator=[*base, "validate", "{output}"]
+            )
+            contract = dict(
+                schema="dispatch-workload-v1",
+                lane=lane,
+                revision=1,
+                capability="opaque-runner-v1",
+                inputs=dict(operation=op),
+                priority=0,
+                exclusive=[],
+                caps=dict(cpu=1, memory=1024, disk=4096, timeout=self.timeout),
+                producer=workloads.capability_digest(producer, exe, self.root),
+                executor=workloads.capability_digest(executor, exe, self.root),
+            )
+            path = self.root / (lane + ".json")
+            setup.publish_file(path, routing.encode(contract), 0o600)
+            self.bindings[lane] = workloads.fingerprint(contract)
+            common = dict(
+                project=str(self.root),
+                runtime=str(exe),
+                executable_sha256=routing.digest(exe.read_bytes()),
+                contract=str(path),
+                contract_sha256=self.bindings[lane],
+                capability="opaque-runner-v1",
+            )
+            setup.publish_file(
+                directory / path.name, routing.encode(common | producer), 0o600
+            )
+            targets[lane] = common | executor
+        config = self.root / "worker.json"
+        setup.publish_file(
+            config,
+            routing.encode(
+                dict(
+                    schema="dispatch-config-v1",
+                    root=str(work),
+                    budget=dict(max_jobs=1, cpu=1, memory=1024, disk=4096),
+                    targets=targets,
+                )
+            ),
+            0o600,
+        )
+        worker = monitored_worker(self, config)
+        first = kinds.submit(self.config, self.lanes[0], ready_only=True)
+        approval.continue_ready(self.config)
+        second = kinds.submit(self.config, self.lanes[1], after_task=first)
+        self.assertFalse(self.request(self.lanes[1]))
+        for lane, task, op in zip(self.lanes, (first, second), ("a", "b"), strict=True):
+            raw = self.request(lane)
+            offer = routing.parse_offer(raw)
+            self.assertEqual(offer.task, task)
+            with self.assertRaises(ValueError):
+                cli.enqueue_routed(
+                    config,
+                    lane,
+                    offer.binding,
+                    task,
+                    routing.encode(json.loads(offer.parameters) | dict(cpu=2)),
+                )
+            cli.enqueue_routed(config, lane, offer.binding, task, offer.parameters)
+            with patch.dict(os.environ, DISPATCH_TEST_SECRET="forbidden"):
+                worker.run_once(expected_task=task)
+            phase, payload = worker.result(task)
+            self.assertEqual(
+                (phase, payload), ("qualified", (op + "-validated\n").encode())
+            )
+            assert payload is not None
+            packet = routing.RESULT + routing.encode(
+                dict(offer=json.loads(raw), passed=True, output=payload.hex())
+            )
+            self.assertEqual(self.handler(packet), self.handler(packet))
+            worker.acknowledge_delivery(task, phase, payload, routing.digest(packet))
+            with database.transaction(self.journal) as db:
+                entry = next(n for n in notifications.all_items(db) if n.task == task)
+                note = notifications.attempt(db, entry)
+            active = approval.approved(
+                self.config, self.root / (note.event + ".json"), submit=False
+            )
+            approval.advance(self.config, active)
+            with database.transaction(self.journal) as db:
+                notifications.acknowledge(db, note)
+            approval.continue_ready(self.config)
+            approval.continue_ready(self.config)
+            self.assertFalse(self.request(lane))
+
     def test_closed_parameter_schema_and_policy(self) -> None:
         with self.assertRaises(ValueError):
             self.request("not-registered-v1")

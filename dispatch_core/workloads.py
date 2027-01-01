@@ -6,12 +6,22 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import subprocess
 import sys
 import sysconfig
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
+
+from verified_tooling.git_support import portable_profile
+from verified_tooling.git_support.portable_profile import (
+    portable_scope as portable_scope,
+)
+from verified_tooling.git_support.portable_profile import (
+    release_contract as release_contract,
+)
+from verified_tooling.git_support.portable_profile import (
+    reviewed_history as reviewed_history,
+)
 
 from . import setup
 from .fields import arguments, fields, strings
@@ -249,140 +259,6 @@ def _check_templates(
         raise ValueError("executor packages differ")
 
 
-def reviewed_history(previous: dict[str, Any]) -> bool:
-    """Limit cross-pin history to the installed public test adapter."""
-    if previous["capability"] != "portable-check-v1" or "attachment" in previous:
-        return False
-    from verified_tooling.git_support.portable_check import verify_selection
-
-    declaration = contract_inputs(previous["inputs"])["selection"]
-    verify_selection(declaration, previous["caps"], False)
-    selection = json.loads(declaration)
-    return selection.get("inventory_mode") == "source-v2" and selection["driver"] in (
-        "cargo",
-        "unittest",
-    )
-
-
-def portable_scope(
-    previous: dict[str, Any],
-    successor: dict[str, Any],
-    *,
-    project: Path | None = None,
-    allow_history: bool = False,
-) -> None:
-    """An inventory renewal cannot add modules, alter budgets or replace a driver."""
-    if previous["capability"] != "portable-check-v1":
-        return
-    if allow_history and "source_mode" not in previous:
-        if not reviewed_history(previous) or previous["inputs"] != successor["inputs"]:
-            raise ValueError("unapproved history transition")
-        previous = previous | {"source_mode": "verified-history"}
-    for key in (
-        "capability",
-        "lane",
-        "priority",
-        "exclusive",
-        "caps",
-        "source_mode",
-        "attachment",
-    ):
-        if previous.get(key) != successor.get(key):
-            raise ValueError("portable scope changed")
-    old = contract_inputs(previous["inputs"])
-    new = contract_inputs(successor["inputs"])
-    if old == new:
-        return
-    if (
-        previous.get("attachment") is not None
-        or old | {"selection": new["selection"]} != new
-    ):
-        raise ValueError("portable source policy changed")
-    from verified_tooling.git_support.portable_check import verify_selection
-
-    verify_selection(old["selection"], previous["caps"], False)
-    verify_selection(new["selection"], previous["caps"], False)
-    before = json.loads(old["selection"])
-    after = json.loads(new["selection"])
-    if before.get("inventory_mode") == "source-v2":
-        _verify_ceiling(before, after, old, project)
-        return
-    if (
-        before["driver"] not in ("unittest", "cargo")
-        or "inventory_mode" in before
-        or after.get("inventory_mode") != "source-v2"
-        or before
-        != {
-            k: v
-            for k, v in after.items()
-            if k not in {"inventory_mode", "approved_pin", "tooling_origin"}
-        }
-    ):
-        raise ValueError("portable module or anchor scope changed")
-
-
-def _verify_ceiling(
-    before: dict[str, Any],
-    after: dict[str, Any],
-    inputs: dict[str, str],
-    project: Path | None,
-) -> None:
-    from verified_tooling.git_support.portable_check import verify_tooling_pin
-    from verified_tooling.git_support.source_revision import Repository
-
-    if (
-        project is None
-        or before["driver"] not in ("unittest", "cargo")
-        or before["approved_pin"] == after.get("approved_pin")
-        or fingerprint(before | {"approved_pin": after.get("approved_pin")})
-        != fingerprint(after)
-    ):
-        raise ValueError("portable ceiling scope changed")
-    # Treat the prior ceiling as the lower bound for this transition. The
-    # shared verifier checks floor <= prior <= successor <= published main.
-    try:
-        verify_tooling_pin(
-            Repository(project, inputs["origin"], inputs["anchor"]),
-            after,
-            before["approved_pin"],
-        )
-    except subprocess.SubprocessError as exc:
-        raise ValueError("unverified tooling history") from exc
-
-
-def release_contract(old: dict[str, Any], rules: dict[str, Any]) -> dict[str, Any]:
-    expected = old | {"revision": old["revision"] + 1}
-    if "reviewed_history" in rules:
-        if (
-            rules["reviewed_history"] is not True
-            or "reviewed_pin" in rules
-            or "source_mode" in old
-            or not reviewed_history(old)
-        ):
-            raise ValueError("invalid history predecessor")
-        return expected | {"source_mode": "verified-history"}
-    if "reviewed_pin" not in rules:
-        return expected
-    pin = rules["reviewed_pin"]
-    if (
-        old["capability"] != "portable-check-v1"
-        or not isinstance(pin, str)
-        or not re.fullmatch("[0-9a-f]{40}", pin)
-    ):
-        raise ValueError("invalid reviewed ceiling")
-    inputs = contract_inputs(old["inputs"])
-    selection = json.loads(inputs["selection"])
-    if (
-        selection.get("inventory_mode") != "source-v2"
-        or selection["approved_pin"] == pin
-    ):
-        raise ValueError("invalid ceiling predecessor")
-    updated = json.dumps(
-        selection | {"approved_pin": pin}, sort_keys=True, separators=(",", ":")
-    )
-    return expected | {"inputs": inputs | {"selection": updated}}
-
-
 def renewal_fields(policy: dict[str, Any]) -> dict[str, Any]:
     keys = {"peer", "previous_package", "package", "release", "templates", "contract"}
     if "previous_release" in policy:
@@ -434,6 +310,39 @@ def _verify_peer(
             raise ValueError("release-only renewal changed workload")
 
 
+def validate_inputs(
+    capability: str, before: dict[str, str], after: dict[str, str]
+) -> None:
+    if capability == "opaque-runner-v1":
+        if before != after:
+            raise ValueError("changed runner profile")
+        return
+    if capability == "portable-check-v1":
+        # The pinned adapter checks the precise profile transition in portable_scope.
+        if before.keys() != after.keys():
+            raise ValueError("changed adapter inputs")
+        return
+    if (
+        set(before) not in ({"origin", "anchor"}, {"origin", "anchor", "selection"})
+        or before.keys() != after.keys()
+        or any(before[k] != after[k] for k in before if k != "selection")
+    ):
+        raise ValueError("renewal inputs changed")
+
+
+def accepts_request(local: dict[str, Any], *, producer: bool) -> bool:
+    if local.get("capability") == "opaque-runner-v1":
+        return True
+    if local.get("capability") != "portable-check-v1":
+        return False
+    variable = "DISPATCH_PARAMETERS_FILE"
+    if producer:
+        return portable_profile.producer_matches(local.get("source_argv"), variable)
+    return all(
+        local.get(k) == v for k, v in portable_profile.templates(variable)[1].items()
+    )
+
+
 def verify_renewal(
     previous: dict[str, Any],
     policy: dict[str, Any],
@@ -478,16 +387,8 @@ def verify_renewal(
         contract_inputs(new["inputs"]),
     )
     templates = fields(rules["templates"], {"argv", "validator"})
-    legacy = set(old_inputs) == {"origin", "anchor"} and separate_repo(
-        templates, old_inputs, local=False
-    )
-    if (
-        (not legacy and not {"origin", "anchor", "selection"} <= old_inputs.keys())
-        or old_inputs.keys() != new_inputs.keys()
-        or any(old_inputs[k] != new_inputs[k] for k in old_inputs if k != "selection")
-    ):
-        raise ValueError("renewal inputs changed")
-    if not legacy:
+    validate_inputs(old["capability"], old_inputs, new_inputs)
+    if not separate_repo(templates, old_inputs, local=False):
         _check_templates(templates, old_inputs, new_inputs)
 
     def identity(package: str) -> str:

@@ -222,7 +222,7 @@ def approved(
     item = Approval(
         journal,
         project,
-        str(json.loads(offer.parameters)["source"]),
+        routing.subject(json.loads(offer.parameters)),
         offer.task,
         offer.ticket,
         expected,

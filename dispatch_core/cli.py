@@ -206,6 +206,15 @@ def _capture(
     lease_check: Callable[[], None] | None = None,
 ) -> bytes:
     environment = os.environ.copy()
+    if parameter_file is not None and "request" in json.loads(
+        parameter_file.read_bytes()
+    ):
+        environment = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(parameter_file.parent),
+            "LC_ALL": "C",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
     if directory is not None:
         environment.update(
             {"TMPDIR": str(directory), "TMP": str(directory), "TEMP": str(directory)}
@@ -523,6 +532,16 @@ def enqueue_routed(
     if routing.parameters(parameters) != parameters:
         raise ValueError("noncanonical routed parameters")
     data = json.loads(parameters, object_pairs_hook=pairs)
+    authority = policy.get("authority")
+    if "request" in data:
+        if (
+            not authority
+            or policy.get("attachment")
+            or not workloads.accepts_request(authority[1], producer=False)
+        ):
+            raise ValueError("unapproved request format")
+    elif authority and authority[1]["capability"] == "opaque-runner-v1":
+        raise ValueError("expected opaque request")
     if "attachment" in data and policy.get("attachment") != "sha256-bytes-v1":
         raise ValueError("attachment not authorized for worker lane")
     resources = policy["resources"]

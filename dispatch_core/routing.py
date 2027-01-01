@@ -12,7 +12,7 @@ import re
 import sqlite3
 import struct
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
@@ -49,16 +49,42 @@ def lanes(value: object) -> tuple[str, ...]:
     return names
 
 
+def subject(data: Mapping[str, object]) -> str:
+    """Only a bounded identifier can enter local checks and notifications."""
+    return str(data["subject"] if "request" in data else data["source"])
+
+
+def opaque(data: object) -> dict[str, str]:
+    item = fields(data, {"subject", "request"})
+    key, payload = item["subject"], item["request"]
+    if (
+        not isinstance(key, str)
+        or not re.fullmatch("[a-f0-9]{32,128}", key)
+        or not isinstance(payload, str)
+        or not 0 < len(payload) <= 31000
+        or len(payload) % 2
+        or not re.fullmatch("[0-9a-f]+", payload)
+    ):
+        raise ValueError("invalid opaque runner request")
+    return {"subject": key, "request": payload}
+
+
 def parameters(raw: bytes) -> bytes:
     ids = {"source", "tree", "pin", "bundle"}
     caps = {"cpu", "memory", "disk", "timeout"}
     if type(raw) is not bytes or len(raw) > MAX_PARAMETERS:
         raise ValueError("oversized source parameters")
     decoded = json.loads(raw, object_pairs_hook=pairs)
-    names = ids | caps
-    if isinstance(decoded, dict) and "attachment" in decoded:
+    if isinstance(decoded, dict) and "request" in decoded:
+        ids = set[str]()
+        names = {"subject", "request"} | caps
+    else:
+        names = ids | caps
+    if ids and isinstance(decoded, dict) and "attachment" in decoded:
         names.add("attachment")
     data = fields(cast(object, decoded), names)
+    if not ids:
+        opaque({k: data[k] for k in ("subject", "request")})
     for name in ids:
         width = 64 if name == "bundle" else 40
         if type(data[name]) is not str or not re.fullmatch(
@@ -69,20 +95,24 @@ def parameters(raw: bytes) -> bytes:
         if type(data[name]) is not int or not 0 < data[name] < 2**63:
             raise ValueError("invalid resource request")
     if "attachment" in data:
-        text = data["attachment"]
-        if not isinstance(text, str) or len(text) > 4 * ((MAX_ATTACHMENT + 2) // 3):
-            raise ValueError("invalid attachment")
-        try:
-            payload = base64.b64decode(text, validate=True)
-        except (ValueError, TypeError) as error:
-            raise ValueError("invalid attachment") from error
-        if (
-            not 0 < len(payload) <= MAX_ATTACHMENT
-            or base64.b64encode(payload).decode("ascii") != text
-            or digest(payload) != data["bundle"]
-        ):
-            raise ValueError("attachment identity mismatch")
+        _attachment(data)
     return encode(data)
+
+
+def _attachment(data: dict[str, object]) -> None:
+    text = data["attachment"]
+    if not isinstance(text, str) or len(text) > 4 * ((MAX_ATTACHMENT + 2) // 3):
+        raise ValueError("invalid attachment")
+    try:
+        payload = base64.b64decode(text, validate=True)
+    except (ValueError, TypeError) as error:
+        raise ValueError("invalid attachment") from error
+    if (
+        not 0 < len(payload) <= MAX_ATTACHMENT
+        or base64.b64encode(payload).decode("ascii") != text
+        or digest(payload) != data["bundle"]
+    ):
+        raise ValueError("attachment identity mismatch")
 
 
 @dataclass(frozen=True)

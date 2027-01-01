@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Narrow reviewed tooling updates for an unchanged authenticated installation."""
 
-import json
 import re
 from pathlib import Path
 from typing import Any
+
+from verified_tooling.git_support.portable_profile import changed as changed
+from verified_tooling.git_support.portable_profile import eligible as eligible
 
 from . import setup, workloads
 from .fields import fields
@@ -65,31 +67,6 @@ def hint(
         raise ValueError("unsupported refresh")
     review = reviewed_scope(authority, binding, trusted, policy)
     return workloads.fingerprint(review[2]) if review else ""
-
-
-def eligible(previous: dict[str, Any]) -> bool:
-    if previous["capability"] != "portable-check-v1":
-        return False
-    inputs = workloads.contract_inputs(previous["inputs"])
-    selection: dict[str, object] = json.loads(inputs["selection"])
-    return (
-        selection.get("inventory_mode") == "source-v2"
-        and selection.get("driver") in ("unittest", "cargo")
-        and "role" not in selection
-        and "attachment" not in previous
-    )
-
-
-def changed(previous: dict[str, Any], contract: dict[str, Any]) -> bool:
-    if not contract:
-        return False
-    expected = workloads.release_contract(
-        previous,
-        {"reviewed_pin": json.loads(contract["inputs"]["selection"])["approved_pin"]},
-    )
-    if workloads.fingerprint(contract) != workloads.fingerprint(expected):
-        raise ValueError("invalid review response")
-    return True
 
 
 def confirm(

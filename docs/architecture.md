@@ -30,3 +30,29 @@ are needed for a hard transient output limit.
 The service uses the pinned Verified Tooling package for process supervision.
 The initial notification, transport and launchd modules derive from that project.
 See the [README](../README.md) for the source pin and license.
+
+## Local runner contracts
+
+An owner can use `opaque-runner-v1` in a paired `dispatch-workload-v1` contract.
+Bind the local producer, runner and validator command templates, executable
+digests, project directories, immutable inputs and exact resource limits.
+The producer's `current` and `verify SUBJECT` operations must emit identical
+bytes for the same work. Their JSON contains only `subject` (32–128 lowercase
+hex digits) and `request` (1–15,500 bytes encoded as lowercase hex). A subject
+must uniquely identify the work in that profile. No field selects a command,
+environment or working directory.
+
+Dispatch adds the four bound limits and delivers the canonical envelope
+through `DISPATCH_PARAMETERS_FILE` in private scratch. The runner emits its
+result on stdout. The independent validator receives the same parameters
+and the result file at the local `{output}` slot. It must check the full
+request and output, exit successfully and emit a nonempty bounded receipt.
+Only that receipt can qualify the fenced claim. A validator must treat the
+request as untrusted data and reject omissions, stale work and empty results.
+
+The pinned VT portable adapter owns the Git, tooling ancestry, Cargo and
+unittest rules. Published source profiles use this envelope while retaining
+their existing capability name. Existing v1 approvals and receipts retain
+their original bytes for replay. Private attachments and protected proof
+profiles stay on their separate restricted paths. Drain outstanding work
+before replacing either installed package or its paired bindings.

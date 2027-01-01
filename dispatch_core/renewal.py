@@ -32,7 +32,7 @@ REGISTER = b"dispatch-capability-register-v1:"
 def _portable_contract(
     shell: dict[str, Any], report: dict[str, Any], producer: str
 ) -> dict[str, Any]:
-    from verified_tooling.git_support.portable_check import templates, verify_selection
+    from verified_tooling.git_support.portable_profile import templates, validate
 
     expected = {
         "schema",
@@ -51,14 +51,9 @@ def _portable_contract(
         shell | {"producer": producer}, executor=False
     )
     inputs = workloads.contract_inputs(contract["inputs"])
-    if (
-        contract["revision"] != 1
-        or contract["capability"] != "portable-check-v1"
-        or set(inputs) != {"origin", "anchor", "selection"}
-        or re.fullmatch(r"[a-f0-9]{40}", inputs["anchor"]) is None
-    ):
+    if contract["revision"] != 1 or contract["capability"] != "portable-check-v1":
         raise ValueError("invalid portable enrollment scope")
-    verify_selection(inputs["selection"], contract["caps"], "attachment" in contract)
+    validate(inputs, contract["caps"], "attachment" in contract)
     if report["shell"] != workloads.fingerprint(shell):
         raise ValueError("portable shell mismatch")
     _, worker = templates("DISPATCH_PARAMETERS_FILE")
@@ -80,8 +75,7 @@ def _accept_portable(
     policy: dict[str, Any],
     value: object,
 ) -> bytes:
-    from verified_tooling.git_support.portable_check import templates
-    from verified_tooling.git_support.source_revision import Repository
+    from verified_tooling.git_support.portable_profile import templates, validate
 
     rule = fields(policy, {"schema", "peer", "release", "package", "shell"})
     report = fields(
@@ -102,7 +96,7 @@ def _accept_portable(
     shell = cast(dict[str, Any], rule["shell"])
     project = Path(str(trusted["project"]))
     inputs = workloads.contract_inputs(shell["inputs"])
-    Repository(project, inputs["origin"], inputs["anchor"])
+    validate(inputs, shell["caps"], "attachment" in shell, project)
     source, _ = templates("DISPATCH_PARAMETERS_FILE")
     producer = workloads.capability_digest(source, Path(sys.executable), project)
     contract = _portable_contract(shell, report, producer)
@@ -743,16 +737,12 @@ def renew(config: Path, lane: str, *, refresh: bool = False) -> None:
     for key in ("schema", "caps", "lane", "capability", "exclusive", "priority"):
         if previous[key] != contract[key]:
             raise ValueError("changed operating policy")
-    keys = set(workloads.contract_inputs(previous["inputs"]))
-    if keys not in ({"origin", "anchor"}, {"origin", "anchor", "selection"}):
-        raise ValueError("invalid renewal inputs")
-    old = fields(previous["inputs"], keys)
-    new = fields(contract["inputs"], keys)
-    if (
-        contract["revision"] != int(str(previous["revision"])) + 1
-        or old["origin"] != new["origin"]
-        or old["anchor"] != new["anchor"]
-    ):
+    workloads.validate_inputs(
+        str(previous["capability"]),
+        workloads.contract_inputs(previous["inputs"]),
+        workloads.contract_inputs(contract["inputs"]),
+    )
+    if contract["revision"] != int(str(previous["revision"])) + 1:
         raise ValueError("wrong renewal authority")
     workloads.portable_scope(previous, contract, project=project, allow_history=permit)
     targets[lane] = _materialize(local, contract, producer=False)
@@ -763,7 +753,7 @@ def renew(config: Path, lane: str, *, refresh: bool = False) -> None:
 
 def enroll_portable(config: Path, lane: str, project: Path, shell_path: Path) -> None:
     """Enroll only a locally approved fixed portable capability."""
-    from verified_tooling.git_support.portable_check import templates
+    from verified_tooling.git_support.portable_profile import templates
 
     cfg = setup.private_json(config)
     if lane not in routing.lanes(cfg["lanes"]):

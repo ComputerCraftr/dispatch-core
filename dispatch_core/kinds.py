@@ -24,7 +24,8 @@ def _arm(config: Path, record: dict[str, object], parent_id: str) -> str:
     approval.require(parent.get("project") == record["project"])
     approval.require(
         parent["lane"] != record["lane"]
-        or params["source"] != cast(dict[str, object], record["parameters"])["source"]
+        or routing.subject(params)
+        != routing.subject(cast(dict[str, object], record["parameters"]))
     )
     task = str(record["task"])
     record.update(after_task=parent_id, after_ticket=parent["ticket"])
@@ -50,17 +51,25 @@ def _arm(config: Path, record: dict[str, object], parent_id: str) -> str:
     return task
 
 
-def _reviewed_range(local: dict[str, object], binding: str) -> bool:
-    from verified_tooling.git_support.portable_check import templates
-
-    manifest = setup.private_json(Path(str(local["contract"])))
-    producer, _ = templates("DISPATCH_PARAMETERS_FILE")
-    return (
-        manifest.get("source_mode") == "verified-history"
-        and workloads.fingerprint(manifest) == binding
-        and local.get("source_argv") == producer["source_argv"]
-        and workloads.reviewed_history(manifest)
-    )
+def _identities(
+    observed: object, policy: dict[str, object], local: dict[str, object]
+) -> dict[str, str]:
+    if not isinstance(observed, dict):
+        raise ValueError("invalid runner identity")
+    if "request" in observed:
+        if policy.get("attachment") or not workloads.accepts_request(
+            local, producer=True
+        ):
+            raise ValueError("opaque request outside local scope")
+        return routing.opaque(cast(object, observed))
+    if local.get("capability") == "opaque-runner-v1":
+        raise ValueError("missing opaque request")
+    names = {"source", "tree", "pin", "bundle"}
+    if "attachment" in observed:
+        if policy.get("attachment") != "sha256-bytes-v1":
+            raise ValueError("attachment not authorized for producer lane")
+        names.add("attachment")
+    return fields(cast(object, observed), names)
 
 
 def submit(
@@ -91,22 +100,21 @@ def submit(
     digest = policy["executable_sha256"]
     identity = setup.run_tool([*argv, "current"], home=Path.home())
     observed = json.loads(identity, object_pairs_hook=pairs)
-    names = {"source", "tree", "pin", "bundle"}
-    if isinstance(observed, dict) and "attachment" in observed:
-        if policy.get("attachment") != "sha256-bytes-v1":
-            raise ValueError("attachment not authorized for producer lane")
-        names.add("attachment")
-    ids = fields(cast(object, observed), names)
+    ids = _identities(observed, policy, raw)
     if source_id is not None:
+        pattern = "[0-9a-f]{32,128}" if "request" in ids else "[0-9a-f]{40}"
         if policy["source_mode"] != "verified-history" or not re.fullmatch(
-            "[0-9a-f]{40}", source_id
+            pattern, source_id
         ):
             raise ValueError("source selection not authorized")
         identity = setup.run_tool([*argv, "verify", source_id], home=Path.home())
-        previous = fields(json.loads(identity, object_pairs_hook=pairs), set(ids))
-        if previous["source"] != source_id or (
-            previous["pin"] != ids["pin"]
-            and not _reviewed_range(raw, policy["binding"])
+        previous = _identities(
+            json.loads(identity, object_pairs_hook=pairs), policy, raw
+        )
+        if (
+            previous.keys() != ids.keys()
+            or routing.subject(previous) != source_id
+            or previous.get("pin") != ids.get("pin")
         ):
             raise ValueError("unverified source or incompatible pin")
         ids = previous
@@ -118,7 +126,7 @@ def submit(
     routing.Offer(lane, ticket, task, binding, encoded)
     # The receipt verifier reopens immutable objects, even after HEAD advances.
     check = dict(
-        argv=[*argv, "verify", ids["source"]],
+        argv=[*argv, "verify", routing.subject(ids)],
         executable_sha256=digest,
         stdout_sha256=approval.sha(identity),
     )
