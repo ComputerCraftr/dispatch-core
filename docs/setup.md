@@ -3,7 +3,7 @@
 Dispatch Core installs a user service from two reviewed wheels. It does not
 create system accounts, configure a runit supervisor, start the service, or
 establish peer authorization. The procedure below is for a Void Linux user
-whose user runit supervision is already configured. The operator owns the
+with runit installed and a dedicated user service tree. The operator owns the
 configuration, journal, source and wheel provenance, and service lifecycle.
 For other platforms the same installer selects launchd on macOS or desktop
 autostart on Linux when no user runit link is present.
@@ -58,12 +58,17 @@ With default XDG paths, the service directory is
 overrides are supported. Set `SERVICE_DIR` to the selected state directory's
 `dispatch-core/service`. To select a user runit tree, create the private
 service directory and the `~/service/dispatch-core` symlink to that exact
-directory before installation. Create a runit `down` marker before linking it,
-so an already-running user supervisor does not start this service before setup
-finishes. Do not stop a shared user supervisor. A conflicting desktop
-autostart registration is refused.
+directory before installation. For a first install, leave this new tree
+unsupervised until registration finishes. A `down` marker prevents startup
+but an active scanner can still create `supervise` before `run` exists.
+Setup rejects this ambiguous state. Do not stop a shared supervisor, remove
+its state, or use this procedure in a tree already scanned by another
+supervisor. A conflicting desktop autostart registration is refused.
 
 ```sh
+umask 077
+SERVICE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/dispatch-core/service"
+WORKER_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/dispatch-core/worker.json"
 install -d -m 700 "$SERVICE_DIR"
 : > "$SERVICE_DIR/down"
 mkdir -p "$HOME/service"
@@ -114,7 +119,15 @@ The bootstrap environment and the installed version are separate. Setup
 stages a versioned environment without network access or global installation,
 then writes the managed registration. Its status reports
 `service_state: not_checked`; it does not check that the process is running.
-When ready, remove the marker for this service, request startup and inspect it:
+For the new tree, start one unprivileged supervisor in a separate persistent
+session as the same user. Use the existing user service manager for startup
+across logins. Never start a second scanner over the same tree.
+
+```sh
+exec runsvdir "$HOME/service"
+```
+
+Once supervision is available, remove the marker for this service, request startup and inspect it:
 
 ```sh
 rm "$SERVICE_DIR/down"
@@ -167,9 +180,14 @@ user-scoped Dispatch installation does not provision those accounts.
 ## Optional local agent configuration
 
 Agent applications are not required for generic work. The optional
-`install --agent-profile` preflights a private Codex or agy conversation
-profile; it does not start an agent or configure wake. See
+`install --agent-profile` preflights a private Codex, AGY or pinned
+OpenCode conversation profile. Existing OpenCode conversations cannot be
+delivered safely through that interface and remain held. Preflight does not start an agent or configure wake. See
 [agent profiles](agent-profile.md) for their acceptance limits.
+
+The optional [Void desktop recipe and integrity check](../packaging/void/README.md)
+are separate from the service installation. Supply a trusted absolute executable
+path for the selected client. Codex uses the configured client default.
 
 Fresh receipt backends are separate, opt-in wake consumers. For AGY the
 preflight `model` is `null` for the configured default or a single alias from
