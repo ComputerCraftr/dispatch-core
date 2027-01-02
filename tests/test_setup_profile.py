@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Profile preflight precedes setup mutation and never runs the selected agent."""
 
+import hashlib
 import json
 import sys
 import tempfile
@@ -15,7 +16,8 @@ class SetupProfileTests(unittest.TestCase):
     def test_profiles_validate_without_launching(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            tool = root / "agent"
+            tool = root / "operator-river" / "local agents" / "custom-client"
+            tool.parent.mkdir(parents=True)
             marker = root / "launched"
             tool.write_text(f"#!/bin/sh\ntouch '{marker}'\n", encoding="utf-8")
             tool.chmod(0o700)
@@ -23,10 +25,17 @@ class SetupProfileTests(unittest.TestCase):
             for adapter, conversation in (
                 ("codex-exec", "2e802ab0-2f6a-4f5a-9b26-e8979eae251d"),
                 ("agy-print", "conversation-1"),
+                ("opencode-run", "session-2"),
             ):
+                identity = (
+                    {"executable_sha256": hashlib.sha256(tool.read_bytes()).hexdigest()}
+                    if adapter == "opencode-run"
+                    else {}
+                )
                 path.write_text(
                     json.dumps(
                         {
+                            **identity,
                             "schema": "dispatch-agent-profile-v1",
                             "adapter": adapter,
                             "executable": str(tool),
@@ -40,7 +49,9 @@ class SetupProfileTests(unittest.TestCase):
                     encoding="utf-8",
                 )
                 path.chmod(0o600)
-                self.assertEqual(load_profile(path).adapter, adapter)
+                profile = load_profile(path)
+                self.assertEqual(profile.adapter, adapter)
+                self.assertEqual(profile.executable, tool)
             self.assertFalse(marker.exists())
 
     def test_invalid_profile_fails_before_setup_mutation(self) -> None:

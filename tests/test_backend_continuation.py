@@ -122,6 +122,21 @@ class BackendTests(unittest.TestCase):
         self.prepare("agy-hosted", False)
         self.check("consumed", False)
 
+    def test_owner_selected_hosted_alias_is_bound_to_preflight(self) -> None:
+        self.prepare("agy-hosted")
+        alias = "fixture-alias"
+        root = self.fixture.root
+        path = root / "agy-receipt-policy.json"
+        policy = setup.private_json(path)
+        policy["model"] = alias
+        setup.publish_file(path, routing.encode(policy), 0o600)
+        self.spec["preflight"] = {"model": alias, "aliases": [alias]}
+        turn = FreshPrint(self.event, self.home / "dispatch-empty", alias)
+        example = test_agy_receipt.PrintTests()
+        example.setUp()
+        (root / "synthetic").write_bytes(example.wire(example.rows(turn)))
+        self.check("consumed", True)
+
     def test_mismatched_backend_cannot_fall_back(self) -> None:
         self.prepare("agy-hosted")
         self.config["backends"] = {self.fixture.lane: "opencode-loopback"}
