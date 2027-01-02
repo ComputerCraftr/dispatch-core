@@ -44,9 +44,37 @@ jobs:
       - if: runner.os == 'Linux'
         run: python -I -B tests/installed_runtime.py
       - run: python -B tests/run.py
+  void-glibc:
+    name: Void Linux x86_64 glibc user service
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Build from the exact checkout and tooling gitlink
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          pin=$(git rev-parse HEAD:verified_tooling)
+          test "$(git -C verified_tooling rev-parse HEAD)" = "$pin"
+          context=$(mktemp -d)
+          git archive HEAD | tar -xf - -C "$context"
+          mkdir -p "$context/verified_tooling"
+          git -C verified_tooling archive "$pin" | tar -xf - -C "$context/verified_tooling"
+          docker build --platform linux/amd64 --tag "dispatch-void:$GITHUB_SHA" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "verified-tooling=$pin" --file "$context/packaging/void/Dockerfile" "$context"
+      - name: Qualify isolated registration, lifecycle and backend profiles
+        run: |
+          docker run --rm --init --network none --cap-drop ALL \
+            --security-opt no-new-privileges --pids-limit 128 --memory 2g --cpus 2 \
+            --env "CI_TEST_REVISION=$GITHUB_SHA" --user 45123:45124 "dispatch-void:$GITHUB_SHA"
   verdict:
     name: Required CI verdict
-    needs: check
+    needs: [check, void-glibc]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -56,4 +84,4 @@ jobs:
           submodules: true
       - env:
           CI_NEEDS_JSON: ${{ toJSON(needs) }}
-        run: python3 -B -m verified_tooling.ci_plan.verdict --require check
+        run: python3 -B -m verified_tooling.ci_plan.verdict --require check void-glibc
