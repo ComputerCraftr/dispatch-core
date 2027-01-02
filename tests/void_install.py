@@ -22,6 +22,7 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
+from typing import cast
 
 WHEELS = Path("/opt/wheels")
 CHECKS = Path("/opt/source/tests/void_checks.py")
@@ -326,7 +327,7 @@ def _exercise(
         value: object = json.loads(_run([*setup, "status"], env, root))
         if not isinstance(value, dict):
             raise TypeError("invalid setup status")
-        return value
+        return cast(dict[str, object], value)
 
     install(wheel, dispatch_hash)
     if status().get("status") != "configured":
