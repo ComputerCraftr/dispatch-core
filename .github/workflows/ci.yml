@@ -53,25 +53,13 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
-      - name: Build from the exact checkout and tooling gitlink
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          pin=$(git rev-parse HEAD:verified_tooling)
-          test "$(git -C verified_tooling rev-parse HEAD)" = "$pin"
-          context=$(mktemp -d)
-          git archive HEAD | tar -xf - -C "$context"
-          mkdir -p "$context/verified_tooling"
-          git -C verified_tooling archive "$pin" | tar -xf - -C "$context/verified_tooling"
-          docker build --platform linux/amd64 --tag "dispatch-void:$GITHUB_SHA" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --label "verified-tooling=$pin" --file "$context/packaging/void/Dockerfile" "$context"
-      - name: Qualify isolated registration, lifecycle and backend profiles
-        run: |
-          docker run --rm --init --network none --cap-drop ALL \
-            --security-opt no-new-privileges --pids-limit 128 --memory 2g --cpus 2 \
-            --env "CI_TEST_REVISION=$GITHUB_SHA" --user 45123:45124 "dispatch-void:$GITHUB_SHA"
+      - uses: ./verified_tooling/.github/actions/container
+        with:
+          mode: isolated-user-test
+          dockerfile: packaging/void/Dockerfile
+          tag: dispatch-void
+          cache-scope: dispatch-void
+          cache-write: "false"
   verdict:
     name: Required CI verdict
     needs: [check, void-glibc]
