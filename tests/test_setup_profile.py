@@ -7,9 +7,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from dispatch_core.agent_profile import load_profile
 from dispatch_core.setup import install
+from verified_tooling.process.role_accounts import SHELL, parse
 
 
 class SetupProfileTests(unittest.TestCase):
@@ -53,6 +56,40 @@ class SetupProfileTests(unittest.TestCase):
                 self.assertEqual(profile.adapter, adapter)
                 self.assertEqual(profile.executable, tool)
             self.assertFalse(marker.exists())
+
+    def test_alternate_operator_and_distinct_local_role_ids(self) -> None:
+        policy = {
+            "controller": 2451,
+            "agy-receipt": 610,
+            "nc-proof": 620,
+            "nc-verifier": 630,
+        }
+        roles = parse(json.dumps(policy).encode())
+        self.assertEqual({item.uid for item in roles}, {610, 620, 630})
+        for item in roles:
+            name = item.role.value
+            user = SimpleNamespace(
+                pw_name=name,
+                pw_uid=item.uid,
+                pw_gid=item.gid,
+                pw_shell=SHELL,
+                pw_dir=item.role.home,
+            )
+            group = SimpleNamespace(gr_name=name, gr_gid=item.gid, gr_mem=[])
+            with (
+                patch("pwd.getpwuid", return_value=user),
+                patch("pwd.getpwnam", return_value=user),
+                patch("pwd.getpwall", return_value=[user]),
+                patch("grp.getgrgid", return_value=group),
+                patch("grp.getgrnam", return_value=group),
+                patch("os.getgrouplist", return_value=[item.gid]) as membership,
+            ):
+                item.verify()
+                membership.return_value = [item.gid, 2451]
+                with self.assertRaises(ValueError):
+                    item.verify()
+        with self.assertRaises(ValueError):
+            parse(json.dumps(policy | {"controller": 620}).encode())
 
     def test_invalid_profile_fails_before_setup_mutation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
