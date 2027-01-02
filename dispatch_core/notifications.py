@@ -14,6 +14,8 @@ import time
 from dataclasses import dataclass
 from typing import Literal
 
+from . import notices
+
 
 @dataclass(frozen=True)
 class Notification:
@@ -110,6 +112,7 @@ def acknowledge(db: sqlite3.Connection, item: Notification) -> None:
     if stored.state != "attempted":
         raise ValueError("notification was not attempted")
     db.execute("UPDATE notifications SET state='consumed' WHERE event=?", (item.event,))
+    notices.enqueue(db, "result", item.event)
 
 
 def refused(db: sqlite3.Connection, item: Notification, delay_seconds: int) -> None:
@@ -146,3 +149,5 @@ def reconcile(
         "UPDATE notifications SET state=?,retry_at_ns=0 WHERE event=?",
         ("consumed" if outcome == "consumed" else "pending", item.event),
     )
+    if outcome == "consumed":
+        notices.enqueue(db, "result", item.event)

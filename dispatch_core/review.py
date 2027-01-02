@@ -18,7 +18,7 @@ from pathlib import Path
 from verified_tooling.git_support.checkout import git_bytes
 from verified_tooling.git_support.review import LIMIT, read_bundle, verify_review
 
-from . import database, setup, transport
+from . import database, notices, setup, transport
 from .fields import fields, pairs, strings
 
 QUERY = b"dispatch-source-scope-v1:"
@@ -299,6 +299,7 @@ def handler(journal: Path, peer: str, key: bytes, authority: Path) -> transport.
                             packet,
                         ),
                     )
+                    notices.enqueue(db, "review", digest)
         return hmac.digest(key, ACK + packet, "sha256")
 
     return receive

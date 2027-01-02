@@ -93,6 +93,80 @@ class ReviewTests(unittest.TestCase):
         self.policy = review.Policy.load(self.auth)
         self.packet = self.policy.packet(self.tree, self.data)
 
+    def test_review_notice_survives_restart_and_replay(self) -> None:
+        from wake_fixture import consumer_python
+
+        from dispatch_core import notices, wake
+
+        journal = self.root / "dispatch.sqlite"
+        config = self.root / "wake.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "schema": "dispatch-wake-v1",
+                    "root": str(self.root),
+                    "argv": [consumer_python(), "-B", "-c", "raise AssertionError"],
+                    "timeout": 5,
+                    "retry_seconds": 1,
+                    "notice_owner": "review-team",
+                }
+            )
+        )
+        config.chmod(0o600)
+        handle = review.handler(journal, self.peer, self.key, self.auth)
+        with (
+            patch.object(notices, "enqueue", side_effect=RuntimeError),
+            self.assertRaises(RuntimeError),
+        ):
+            handle(self.packet)
+        with database.transaction(journal) as db:
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM review_inbox").fetchone(), (0,)
+            )
+        ack = handle(self.packet)
+        self.assertEqual(ack, hmac.digest(self.key, review.ACK + self.packet, "sha256"))
+        with self.assertRaises(RuntimeError), database.transaction(journal) as db:
+            self.assertEqual(notices.deliver(db, "wrong-owner"), 1)
+            raise RuntimeError("rollback")
+        self.assertEqual(notices.page(journal, "wrong-owner", 0), [])
+        with patch.object(wake, "_execute", side_effect=AssertionError):
+            self.assertEqual(wake.consume_once(config), "idle")
+            self.assertEqual(
+                review.handler(journal, self.peer, self.key, self.auth)(self.packet),
+                ack,
+            )
+            self.assertEqual(wake.consume_once(config), "idle")
+        output = subprocess.check_output(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "dispatch_core.wake",
+                "--config",
+                str(config),
+                "--notices-after",
+                "0",
+            ],
+            timeout=10,
+        )
+        self.assertEqual(
+            json.loads(output),
+            [
+                {
+                    "sequence": 1,
+                    "kind": "review",
+                    "identity": hashlib.sha256(self.packet).hexdigest(),
+                    "source": self.policy.source,
+                    "generation": 1,
+                    "project": "test/project",
+                    "action": "awaiting-review",
+                }
+            ],
+        )
+        self.assertEqual(notices.page(journal, "review-team", 1), [])
+        with self.assertRaises(ValueError):
+            notices.page(journal, "unexpected/owner", 0)
+
     def test_rejects_wrong_scope_stale_corrupt_and_revoked(self) -> None:
         handle = review.handler(self.journal, self.peer, self.key, self.auth)
         for packet in (

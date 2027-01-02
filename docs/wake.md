@@ -165,3 +165,29 @@ session and transcript digest, rechecks the route and records the outcome
 before returning the ACK. Only consumed qualifying outcomes can release an
 approved successor. Reconcile interrupted attempts separately. Never replay
 a provider transcript to acknowledge a different notification.
+
+## Local owner inbox
+
+The managed macOS wake configuration selects the mailbox `local`. For an
+independent consumer, set `"notice_owner": "local"` in its private wake
+configuration. Choose a stable label beginning with a lowercase ASCII letter
+and containing up to 48 lowercase letters, digits or hyphens. Use one owner
+per journal. Filesystem permissions protect the journal. A label only routes
+notices and does not provide access control.
+
+Each wake sweep assigns up to 32 pending notices to that mailbox. Read a
+page with the installed interpreter and the same configuration.
+
+```sh
+python3 -IB -m dispatch_core.wake --config /absolute/private/wake.json --notices-after 0
+```
+
+Save the last processed sequence locally and pass it on the next read.
+Repeated reads return the same entries. Only new verified review arrivals,
+observed peer statuses and consumed terminal callbacks create notices.
+Review intake and notice insertion commit together before the peer receives
+its acknowledgement. The review notice identifies the project, source,
+approval generation and packet digest. It leaves the source awaiting human
+review. Neither review nor status notices invoke the callback, import code,
+post to a chat or authorize execution. Only a separately approved work
+continuation can enqueue a successor.

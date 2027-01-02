@@ -50,6 +50,29 @@ class WakeTests(unittest.TestCase):
         )
         self.config.chmod(0o600)
 
+    def test_local_result_view(self) -> None:
+        from dispatch_core import notices
+
+        self.configure('import sys; print(sys.stdin.readline(),end="")')
+        policy = json.loads(self.config.read_text())
+        policy["notice_owner"] = "operator"
+        self.config.write_text(json.dumps(policy))
+        self.assertEqual(wake.consume_once(self.config), "consumed")
+        self.assertEqual(wake.consume_once(self.config), "idle")
+        item = self.state()
+        self.assertEqual(
+            notices.page(self.root / "dispatch.sqlite", "operator", 0),
+            [
+                {
+                    "sequence": 1,
+                    "kind": "result",
+                    "identity": item.event,
+                    "phase": "qualified",
+                    "evidence": item.evidence,
+                }
+            ],
+        )
+
     def state(self) -> notifications.Notification:
         with database.transaction(self.root / "dispatch.sqlite") as db:
             items = notifications.all_items(db)

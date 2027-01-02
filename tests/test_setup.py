@@ -472,6 +472,7 @@ class SetupTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_managed(files, previous)
         wake = json.loads(files[paths.config / "armed-wake.json"])
+        self.assertEqual(wake["notice_owner"], "local")
         self.assertEqual(wake["continuation_config"], str(headless))
         self.assertEqual(
             wake["argv"], [str(final / "bin/dispatch-headless"), str(headless)]

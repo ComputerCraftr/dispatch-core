@@ -92,6 +92,7 @@ def callbacks(
                     "root": root,
                     "timeout": 180,
                     "retry_seconds": 15,
+                    "notice_owner": "local",
                     "argv": [str(wrapper), str(headless)],
                 },
                 sort_keys=True,

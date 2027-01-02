@@ -27,7 +27,7 @@ from verified_tooling.process.process_group import (
     run_group,
 )
 
-from . import database, notifications
+from . import database, notices, notifications
 from .fields import arguments, fields, pairs
 
 MAX_CONFIG = 65_536
@@ -35,10 +35,8 @@ MAX_ACK = 256
 _stop = threading.Event()
 
 
-def _has_continuation(value: object) -> bool:
-    return isinstance(value, dict) and "continuation_config" in cast(
-        dict[str, object], value
-    )
+def _has_field(value: object, key: str) -> bool:
+    return isinstance(value, dict) and key in cast(dict[str, object], value)
 
 
 def _config(path: Path) -> dict[str, Any]:
@@ -72,8 +70,11 @@ def _config(path: Path) -> dict[str, Any]:
         raise ValueError("configuration changed")
     parsed: object = json.loads(raw, object_pairs_hook=pairs)
     keys = {"schema", "root", "argv", "timeout", "retry_seconds"}
-    if _has_continuation(parsed):
+    if _has_field(parsed, "continuation_config"):
         keys.add("continuation_config")
+    if _has_field(parsed, "notice_owner"):
+        keys.add("notice_owner")
+        notices.owner(cast(dict[str, object], parsed)["notice_owner"])
     item = fields(parsed, keys)
     if item["schema"] != "dispatch-wake-v1":
         raise ValueError("invalid wake config")
@@ -182,6 +183,13 @@ def consume_once(config_path: Path) -> str:
     """Deliver one pending notification; ambiguous attempts are never resent."""
     policy = _config(config_path)
     root = Path(policy["root"])
+    if "notice_owner" in policy:
+        with database.transaction(root / "dispatch.sqlite") as db:
+            notices.deliver(db, policy["notice_owner"])
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='work'"
+            ).fetchone():
+                return "idle"
     item = _next(root)
     if item is None:
         _continue(policy)
@@ -239,8 +247,24 @@ def serve(config_path: Path, *, idle_seconds: float = 1.0) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--serve", action="store_true")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--serve", action="store_true")
+    action.add_argument("--notices-after", type=int, metavar="SEQUENCE")
     args = parser.parse_args()
+    if args.notices_after is not None:
+        config = _config(args.config)
+        recipient = notices.owner(config.get("notice_owner"))
+        print(
+            json.dumps(
+                notices.page(
+                    Path(config["root"]) / "dispatch.sqlite",
+                    recipient,
+                    args.notices_after,
+                ),
+                sort_keys=True,
+            )
+        )
+        return
     if args.serve:
         serve(args.config)
         return

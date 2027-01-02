@@ -13,7 +13,7 @@ from pathlib import Path
 
 from test_roundtrip import identity
 
-from dispatch_core import control, database, receiver, transport
+from dispatch_core import control, database, notices, receiver, transport
 
 
 class StatusTests(unittest.TestCase):
@@ -107,6 +107,12 @@ class StatusTests(unittest.TestCase):
             (self.worker, {"observed": 2, "delivered": 3}),
             (self.server, {"observed": 3, "delivered": 2}),
         ):
+            with database.transaction(journal) as db:
+                self.assertEqual(notices.deliver(db, "operator"), counts["observed"])
+                self.assertEqual(notices.deliver(db, "operator"), 0)
+            self.assertEqual(
+                len(notices.page(journal, "operator", 0)), counts["observed"]
+            )
             with database.transaction(journal) as db:
                 self.assertEqual(
                     dict(

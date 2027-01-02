@@ -13,7 +13,7 @@ import sqlite3
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from . import database, sender, setup, transport
+from . import database, notices, sender, setup, transport
 from .fields import fields, pairs
 
 PREFIX = b"dispatch-status-v1:"
@@ -242,6 +242,7 @@ def observe(path: Path, bindings: dict[str, str]) -> int:
             db.execute(
                 "UPDATE peer_status SET state='observed' WHERE id=?", (identity,)
             )
+            notices.enqueue(db, "status", identity)
         return len(rows)
 
 
