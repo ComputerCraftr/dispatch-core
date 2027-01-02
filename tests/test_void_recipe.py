@@ -169,3 +169,21 @@ class RecipeTests(unittest.TestCase):
                             self.app.verified_index_original(self.stage)
                     self.assertIn("--verify", run.call_args.args[0])
                     self.assertTrue(run.call_args.kwargs["check"])
+
+    def test_cached_archive_still_requires_signature(self) -> None:
+        cached = self.stage / "hostdir/sources/chatgpt-bin-1.2" / self.release.archive
+        cached.parent.mkdir(parents=True)
+        cached.write_bytes(b"fixture")
+        with (
+            patch.object(self.app, "download", side_effect=AssertionError),
+            patch.object(
+                self.app, "verify", side_effect=ValueError("signature")
+            ) as verify,
+        ):
+            with self.assertRaisesRegex(ValueError, "signature"):
+                self.app.cache_archive(
+                    self.stage, self.release, self.app.sha256(cached)
+                )
+            verify.assert_called_once_with(
+                self.stage, f"1.2/x86_64/{self.release.archive}", cached
+            )
