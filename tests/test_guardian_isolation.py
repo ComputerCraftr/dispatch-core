@@ -13,6 +13,7 @@ from unittest.mock import patch
 from dispatch_core import guardian_isolation as isolation
 from verified_tooling.process import guardian_service as service
 from verified_tooling.process.linux_guardian import Claim
+from verified_tooling.process.role_accounts import Account, Role
 
 
 class IsolationTests(unittest.TestCase):
@@ -38,11 +39,18 @@ class IsolationTests(unittest.TestCase):
             fields = list(original)
             fields[stat.ST_MODE] = stat.S_IFSOCK | 0o660
             fields[stat.ST_UID] = 0
+            fields[stat.ST_GID] = os.getuid()
             return os.stat_result(fields)
 
         endpoint.touch()
         self.enterContext(patch.object(Path, "lstat", metadata))
+        verify = self.enterContext(patch.object(Account, "verify", autospec=True))
         args = isolation.verifier_command(os.getuid())
+        verify.assert_called_once_with(Account(Role.VERIFIER, os.getuid(), os.getuid()))
+        verify.side_effect = ValueError("wrong identity")
+        with self.assertRaisesRegex(ValueError, "wrong identity"):
+            isolation.verifier_command(os.getuid())
+        verify.side_effect = None
         self.assertEqual(
             args[-5:], ("--ro-bind", str(endpoint), "/observer", "--", "/bin/verifier")
         )
@@ -57,7 +65,7 @@ class IsolationTests(unittest.TestCase):
 
     def test_credentials_and_environment_must_be_minimal(self) -> None:
         proc = self.root
-        status = "Uid: 17 17 17 17\nGroups:\nNoNewPrivs: 1\nCapEff: 0\nCapPrm: 0\nCapInh: 0\nCapAmb: 0\n"
+        status = "Uid: 17 17 17 17\nGid: 17 17 17 17\nGroups:\nNoNewPrivs: 1\nCapEff: 0\nCapPrm: 0\nCapInh: 0\nCapAmb: 0\n"
         env = b"TMPDIR=/work\0HOME=/nonexistent\0PATH=/usr/bin:/bin\0"
         (proc / "status").write_text(status)
         (proc / "environ").write_bytes(env)
@@ -65,6 +73,10 @@ class IsolationTests(unittest.TestCase):
             os.path, "samefile", side_effect=[True, True, False, False, False, False]
         ):
             isolation.require_process(proc, 17, service.RUNTIME)
+        (proc / "status").write_text(status.replace("Gid: 17", "Gid: 0"))
+        with self.assertRaises(PermissionError):
+            isolation.require_process(proc, 17, service.RUNTIME)
+        (proc / "status").write_text(status)
         (proc / "environ").write_bytes(env + b"BROKER_KEY=canary\0")
         with self.assertRaises(PermissionError):
             isolation.require_process(proc, 17, service.RUNTIME)

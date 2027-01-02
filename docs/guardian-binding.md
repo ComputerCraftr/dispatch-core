@@ -41,8 +41,11 @@ source staging nor a peer message authorizes proof execution.
 
 Require paired reviewed wheels, a separately reviewed gate and root authority
 entry point, working SO_PEERPIDFD and a root-owned cgroup v2 control/jobs
-hierarchy with cpu, memory and pids. Require a locked nc-proof account with
-a dedicated primary group, no other groups, /nonexistent and /usr/bin/nologin.
+hierarchy with cpu, memory and pids. Follow the pinned
+[Void account procedure](../verified_tooling/docs/void-accounts.md) for
+the locked nc-proof and nc-verifier users. Run the account check before
+activation and match the reviewed controller UID and proof UID/GID to
+the local policy. The AGY account has no role in proof admission.
 Keep the controller identity, credentials and other jobs inaccessible.
 The root-only /etc/dispatch-guardian/policy contains controller UID, proof UID,
 proof GID and approved PID ceiling. Follow VT docs/guardian-service.md for
@@ -199,7 +202,7 @@ Before admission the host authority needs the following inputs.
 ### Host provisioning for operator review
 
 1. Review the paired wheels, runtime seal, source export and policy above.
-   Provide a separate locked verifier UID and private group, distinct from
+   Provide the nc-verifier UID and matching private GID, distinct from
    the controller and proof account. Under the 12 GiB lease mount reserve
    root-owned `native` mode 0700 and an empty verifier-owned `verifier`
    mode 0700. Neither is visible to the ML sandbox. Budget the original

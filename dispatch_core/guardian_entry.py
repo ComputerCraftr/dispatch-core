@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import os
-import platform
 import pwd
 import re
 import socket
@@ -17,6 +16,7 @@ from dataclasses import fields as attributes
 from pathlib import Path
 
 from verified_tooling.process import guardian_service as service
+from verified_tooling.process.guardian_service import host_policy as host_policy
 from verified_tooling.process.process_group import run_group
 
 from . import guardian_binding as bridge
@@ -38,21 +38,6 @@ def execution_until(started_ns: int) -> int:
     if type(started_ns) is not int or not 0 < started_ns <= now < cutoff:
         raise TimeoutError("guardian review reserve reached")
     return cutoff
-
-
-def host_policy() -> tuple[int, int, int, int]:
-    if (
-        sys.platform != "linux"
-        or platform.machine() != "x86_64"
-        or os.getresuid() != (0, 0, 0)
-    ):
-        raise PermissionError("requires the isolated Linux system authority")
-    path = ETC / "policy"
-    service.trusted(path, False)
-    control, uid, gid, pids = map(int, path.read_text().split())
-    if min(control, uid, gid, pids) <= 0 or control == uid or pids > 65535:
-        raise PermissionError("invalid account policy")
-    return control, uid, gid, pids
 
 
 def source_policy(source: str) -> bridge.Approval:

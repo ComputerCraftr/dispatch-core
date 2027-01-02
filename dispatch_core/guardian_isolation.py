@@ -8,6 +8,7 @@ from pathlib import Path
 
 from verified_tooling.process import guardian_service as service
 from verified_tooling.process.linux_guardian import Claim
+from verified_tooling.process.role_accounts import Account, Role
 
 
 def verifier_command(uid: int) -> tuple[str, ...]:
@@ -29,9 +30,11 @@ def verifier_command(uid: int) -> tuple[str, ...]:
         or any(work.iterdir())
         or not stat.S_ISSOCK(peer.st_mode)
         or peer.st_uid != 0
-        or peer.st_mode & 0o007
+        or peer.st_gid != uid
+        or stat.S_IMODE(peer.st_mode) != 0o660
     ):
         raise PermissionError("unapproved verifier workspace or channel")
+    Account(Role.VERIFIER, uid, uid).verify()
     args = service.sandbox()
     writable = str(service.SLOT / "work")
     if (
@@ -54,6 +57,7 @@ def require_process(proc: Path, uid: int, runtime: Path) -> None:
     if (
         uid <= 0
         or status["Uid"].split() != [str(uid)] * 4
+        or status.get("Gid", "").split() != [str(uid)] * 4
         or status["Groups"].strip()
         or status["NoNewPrivs"].strip() != "1"
         or any(int(status[key], 16) for key in ("CapInh", "CapPrm", "CapEff", "CapAmb"))
