@@ -20,7 +20,9 @@ RUN test ! -e /opt/source/.git && test ! -e /opt/source/verified_tooling/.git
 RUN --network=none PIP_CONFIG_FILE=/dev/null PIP_NO_INDEX=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1 \
     python3 -m pip wheel --no-build-isolation --no-deps --no-cache-dir \
-    --wheel-dir /opt/wheels /opt/source/verified_tooling /opt/source
+    --wheel-dir /opt/wheels /opt/source/verified_tooling /opt/source \
+    && cd /opt/wheels && set -- ./*.whl && test "$#" -eq 2 \
+    && LC_ALL=C sha256sum *.whl > SHA256SUMS
 
 ENV HOME=/home/mira-ci
 USER 45123:45124
