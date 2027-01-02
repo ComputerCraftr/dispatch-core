@@ -1,70 +1,191 @@
 # User-scoped installation
 
-Run this command from an environment where Dispatch Core is already installed.
-The isolated `-I` flag does not load the module from a checkout. Install both
-pinned wheels into the private user environment:
+Dispatch Core installs a user service from two reviewed wheels. It does not
+create system accounts, configure a runit supervisor, start the service, or
+establish peer authorization. The procedure below is for a Void Linux user
+whose user runit supervision is already configured. The operator owns the
+configuration, journal, source and wheel provenance, and service lifecycle.
+For other platforms the same installer selects launchd on macOS or desktop
+autostart on Linux when no user runit link is present.
+
+## Build and verify the wheels
+
+Start in a clean, trusted Dispatch checkout at the reviewed commit, with its
+exact `verified_tooling` gitlink initialized. Check that both working trees are
+clean and record both commit IDs. A package version alone does not identify a
+source revision.
 
 ```sh
-python -IB -m dispatch_core.setup install \
-  --wheel /absolute/dispatch_core-0.1.0-py3-none-any.whl --sha256 DISPATCH_SHA256 \
-  --tooling-wheel /absolute/verified_tooling-0.1.0-py3-none-any.whl \
-  --tooling-sha256 TOOLING_SHA256 --revision COMMIT
+git submodule update --init verified_tooling
+git status --short
+git rev-parse HEAD
+git submodule status verified_tooling
+git -C verified_tooling status --short
+git -C verified_tooling rev-parse HEAD
 ```
 
-Build the tooling wheel from the exact `verified_tooling` Git link of the
-Dispatch commit. Obtain and verify both wheel digests independently. The package
-version does not identify a source revision. The revision supplied to setup is
-an operator-provided identity, not a claim derived from the wheel. The invoking
-Python must have pip with `--python` support. Setup uses no network or global
-package installation.
+Use a trusted Python 3.12 or newer build environment with pip and the build
+backend required by each `pyproject.toml` already installed. For example,
+with `BUILD_PYTHON` set to its absolute interpreter and `WHEEL_DIR` to an empty,
+private absolute directory:
 
-Provide the owner-only `receive.json` or `worker.json` and initialize referenced
-journals before installation. Setup checks both configurations when present. It
-registers the receiver on macOS and the worker on Linux. A private `poller.json`
-selects the outbound poller for the Linux service.
+```sh
+"$BUILD_PYTHON" -m pip wheel --no-index --no-build-isolation --no-deps \
+  --wheel-dir "$WHEEL_DIR" ./verified_tooling .
+sha256sum "$WHEEL_DIR"/*.whl
+```
 
-On macOS the files live under `~/Library/Application Support/dispatch-core`.
-On Linux they live under XDG data, config and state roots, defaulting to
-`~/.local/share`, `~/.config` and `~/.local/state`. Absolute, owner-controlled
-XDG overrides are accepted. Linux selects either the preexisting
-`~/service/dispatch-core` runit link or desktop autostart, never both. Setup
-writes registration files but does not start or restart services.
+Select the single Dispatch wheel and single Verified Tooling wheel produced by
+that build. Compare their SHA-256 values with independently approved artifact
+digests before installation; merely computing a digest does not establish
+provenance. These commands bind installation to exact wheel bytes; they do not
+promise byte-for-byte reproducible builds. Review the source and build tools as
+well. The installer validates wheel contents and uses the supplied revision as
+operator-provided identity; it does not derive that revision from the wheel.
 
-## Incoming connections on macOS
+## Prepare and install on Void
 
-Run `python -IB -m dispatch_core.setup status` after registration. The
-`incoming_connections` field reports the read-only Application Firewall query
-for the installed Python executable. Review the macOS prompt for that exact
-receiver. A runtime change may require a fresh decision. Setup never modifies
-firewall rules. An allowed result establishes neither peer reachability nor a
-successful TLS handshake. Verify the authenticated receipt before treating a
-remote task as complete.
+Create owner-only configuration before registration. The Linux worker needs
+`worker.json`; an outbound routed worker also needs `poller.json`.
+Follow the [CLI guide](cli.md#blind-discovery-of-routed-work) for the locally
+approved worker, lane, TLS and journal configuration. Keep secrets outside the
+checkout. Setup validates the configured journal paths and private files, but
+registration is not proof of an authenticated connection or a qualified job.
+
+With default XDG paths, the service directory is
+`$HOME/.local/state/dispatch-core/service` and configuration is under
+`$HOME/.config/dispatch-core`. Owner-controlled, existing absolute XDG
+overrides are supported. Set `SERVICE_DIR` to the selected state directory's
+`dispatch-core/service`. To select a user runit tree, create the private
+service directory and the `~/service/dispatch-core` symlink to that exact
+directory before installation. Create a runit `down` marker before linking it,
+so an already-running user supervisor does not start this service before setup
+finishes. Do not stop a shared user supervisor. A conflicting desktop
+autostart registration is refused.
+
+```sh
+install -d -m 700 "$SERVICE_DIR"
+: > "$SERVICE_DIR/down"
+mkdir -p "$HOME/service"
+ln -s "$SERVICE_DIR" "$HOME/service/dispatch-core"
+```
+
+Create a fresh private bootstrap environment with Python 3.12 or newer; `-I`
+does not import from a checkout. Its pip must support `--python`. Set
+`BOOT_DIR` to a new absolute private path, `DISPATCH_WHEEL` and
+`TOOLING_WHEEL` to canonical absolute wheel paths, and the two SHA-256
+variables and `DISPATCH_REVISION` to the independently approved values. Check
+both hashes before installing either wheel into the bootstrap environment:
+
+```sh
+umask 077
+python3 -m venv --copies "$BOOT_DIR"
+BOOT_PYTHON="$BOOT_DIR/bin/python"
+printf '%s  %s\n' "$TOOLING_SHA256" "$TOOLING_WHEEL" | sha256sum -c - && \
+printf '%s  %s\n' "$DISPATCH_SHA256" "$DISPATCH_WHEEL" | sha256sum -c - && \
+"$BOOT_PYTHON" -m pip install --no-index --no-deps \
+  "$TOOLING_WHEEL" "$DISPATCH_WHEEL"
+```
+
+Initialize a new, empty worker journal through the configured worker API
+before setup; this validates the local target policy and creates the journal,
+but does not launch a job. Set `WORKER_CONFIG` to the absolute private
+`worker.json` path. For an existing queue, preserve its journal and use its
+reviewed configuration and budget; do not replace it. Any other journals
+referenced by optional receiver or wake configuration must already exist.
+
+```sh
+"$BOOT_PYTHON" -IB -c 'from pathlib import Path; import sys
+from dispatch_core.cli import configured_worker
+configured_worker(Path(sys.argv[1]))' "$WORKER_CONFIG"
+```
+
+Register the service with those same verified artifacts:
+
+```sh
+"$BOOT_PYTHON" -IB -m dispatch_core.setup install \
+  --wheel "$DISPATCH_WHEEL" --sha256 "$DISPATCH_SHA256" \
+  --tooling-wheel "$TOOLING_WHEEL" --tooling-sha256 "$TOOLING_SHA256" \
+  --revision "$DISPATCH_REVISION"
+"$BOOT_PYTHON" -IB -m dispatch_core.setup status
+```
+
+The bootstrap environment and the installed version are separate. Setup
+stages a versioned environment without network access or global installation,
+then writes the managed registration. Its status reports
+`service_state: not_checked`; it does not check that the process is running.
+When ready, remove the marker for this service, request startup and inspect it:
+
+```sh
+rm "$SERVICE_DIR/down"
+sv up "$SERVICE_DIR"
+sv status "$SERVICE_DIR"
+```
+
+Check the actual authenticated registration and terminal receipt separately.
+The generated service uses the versioned environment's interpreter and either
+the configured poller or the local worker. It does not create a wake service.
+See [notification delivery](wake.md) for the separate consumer.
 
 ## Upgrade and removal
 
-Before upgrade or uninstall, stop and unregister the service with the relevant
-user supervisor. Setup refuses an active or unknown supervisor, live or
-uncertain journal state, unmanaged changes, or another installer. It holds the
-journal write locks across the switch and restores the previous registration on
-a switch failure. Journals, configs and staged versions are retained.
+Drain or reconcile active work first. Stop the service using the same user
+supervisor and verify it is down before running setup:
 
-`python -IB -m dispatch_core.setup status` checks the registration and reports
-`service_state: not_checked`. `python -IB -m dispatch_core.setup uninstall`
-removes only the managed registration after the stopped and quiescent checks.
+```sh
+: > "$SERVICE_DIR/down"
+sv down "$SERVICE_DIR"
+sv status "$SERVICE_DIR"
+```
 
-## Optional agent profiles
+For an upgrade, repeat the wheel verification and `install` command with the
+new exact artifacts, then start and check the service as above. Setup refuses
+an active or unknown supervisor, live or uncertain journal state, unmanaged
+changes, or a concurrent installer. It holds journal write locks across the
+switch and restores the previous registration if the switch fails. Preserve the
+previous verified artifacts for a reviewed rollback; do not replay held work.
 
-Wake is separate from the worker and receiver. Generic setup does not require an
-agent application. `install --agent-profile /absolute/private/profile.json`
-performs a side-effect-free preflight for an explicitly selected Codex or agy
-profile before making changes. It validates the trusted executable and exact
-configured conversation. Missing or invalid profiles fail preflight. It neither
-starts an agent nor configures or starts wake. Use the separate
-[notification guide](wake.md) for wake configuration.
+To remove the managed registration after the same stopped and quiescent
+checks, run:
 
-On x86_64 glibc Void, an operator may separately use a verified void-packages
-checkout containing `srcpkgs/chatgpt-bin/update.py` to verify the signed release
-and build or install the optional Codex application. Supply a trusted absolute
-executable in the profile, such as `/usr/lib/chatgpt/resources/codex` where
-applicable. Missing or untrusted executables fail preflight. Setup does not
-download or install the application.
+```sh
+"$BOOT_PYTHON" -IB -m dispatch_core.setup uninstall
+```
+
+Setup retains journals, configurations and staged versions. Once the
+registration is removed, retire this service's link separately after confirming
+that it points to the intended service directory:
+
+```sh
+rm "$HOME/service/dispatch-core"
+```
+
+The shared [Void account guide](../verified_tooling/docs/void-accounts.md)
+describes separate privileged roles and their operator review boundary; ordinary
+user-scoped Dispatch installation does not provision those accounts.
+
+## Optional local agent configuration
+
+Agent applications are not required for generic work. The optional
+`install --agent-profile` preflights a private Codex or agy conversation
+profile; it does not start an agent or configure wake. See
+[agent profiles](agent-profile.md) for their acceptance limits.
+
+Fresh receipt backends are separate, opt-in wake consumers. For AGY the
+preflight `model` is `null` for the configured default or a single alias from
+the trusted local `aliases` list. For OpenCode the `profile` includes
+`provider` and literal loopback `base_url`; omit `model` for its configured
+default or use the approved alias, optionally qualified as `provider/alias`.
+The alias must be present in the locally verified configuration and endpoint
+inventory. These are JSON fields, not shell arguments supplied by a job.
+The [wake guide](wake.md#fresh-receipt-qualification) specifies the remaining
+fields, dedicated home, tool restrictions, and separate hosted authorization.
+Do not put credentials in these profiles or the repository.
+
+## Incoming connections on macOS
+
+After registration, `python -IB -m dispatch_core.setup status` reports the
+read-only Application Firewall query for the installed Python executable.
+Review any prompt for that exact receiver. A runtime change may require a new
+decision. Setup does not modify firewall rules, and an allowed result does not
+prove peer reachability or a successful TLS handshake.

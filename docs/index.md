@@ -4,8 +4,8 @@ Choose a route based on what you need to do.
 
 ## Install and use
 
-- [User-scoped installation](setup.md) covers pinned wheels, private paths,
-  service registration and safe upgrade or removal.
+- [User-scoped installation](setup.md) covers building and verifying pinned
+  wheels, Void user runit registration, and safe upgrade or removal.
 - The [CLI guide](cli.md) includes a local smoke example, blind discovery and
   the source-aware workload contract.
 - [Sending a result](sender.md), [notification delivery](wake.md) and optional
