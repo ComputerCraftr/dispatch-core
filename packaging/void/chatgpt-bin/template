@@ -1,0 +1,26 @@
+# Template file for 'chatgpt-bin'
+pkgname=chatgpt-bin
+version=26.1218.102019
+revision=1
+archs="x86_64"
+depends="libXScrnSaver libglvnd libnotify libsecret mesa-dri
+ mesa-vulkan-lavapipe python3 tar vulkan-loader xdg-utils xz"
+short_desc="OpenAI ChatGPT desktop application"
+maintainer="Orphaned <orphan@voidlinux.org>"
+license="custom:Proprietary"
+homepage="https://learn.chatgpt.com/docs/linux/linux-app"
+distfiles="https://persistent.oaistatic.com/codex-app-prod/linux/arch/${version}/x86_64/${pkgname}-${version}-${revision}-x86_64.pkg.tar.zst"
+checksum=da10d109ae9f9165a531b15fa616bd29ec8677fcc72f277e0db76c68f2ccfa93
+repository=nonfree
+restricted=yes
+nopie=yes
+nostrip=yes
+noshlibprovides=yes
+# Chromium loads the Qt theme shims only when the corresponding Qt is available.
+skiprdeps="/usr/lib/chatgpt/libqt5_shim.so /usr/lib/chatgpt/libqt6_shim.so"
+
+do_install() {
+	# Use the application payload, including its launcher and desktop assets.
+	vcopy usr /
+	rm -r "${DESTDIR}/usr/share/lintian"
+}
