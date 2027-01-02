@@ -338,6 +338,32 @@ updates the active kind before replying. Resume submissions after the
 worker has installed its matching binding and resumed discovery.
 Keep the old service and policy available for rollback until then.
 
+### Recover one missing stage contract
+
+Use this read-only command only when both installations support recovery and
+the broker still holds the active registered stage contract. Keep the lane
+stopped. Supply the private poller configuration and an owner-only JSON file
+containing exactly these fields.
+
+* `previous` is the absolute path to the retained stage contract immediately
+  before the missing revision.
+* `binding` is its independently recorded canonical SHA-256.
+* `report` contains the missing revision’s original `peer`, `release`, `project`,
+  `runtime` and `package` measurements. Use retained verified records. If these
+  cannot be established independently, stop.
+
+```sh
+python3 -IB -m dispatch_core.stage_recovery --config "$POLLER" --retained "$RETAINED"
+```
+
+Keep stdout private. The command checks a fresh authenticated reply against the
+exact local scope, historical executor and current registration. It prints the
+recovered contract without installing it or enabling a lane. Verify the digest
+against the broker registration and the retained local command templates before
+restoring the worker declaration through the stopped-service procedure. Normal
+drain and renewal checks still apply. Recovery cannot skip revisions or
+authorize a changed scope.
+
 ### Migrate an existing source audit
 
 An operator may migrate a legacy source-connectivity target after a

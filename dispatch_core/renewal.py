@@ -20,6 +20,7 @@ from . import (
     routing,
     sender,
     setup,
+    stage_recovery,
     transport,
     workloads,
 )
@@ -569,6 +570,12 @@ def handler(
 
     def serve(packet: bytes) -> bytes:
         nonlocal challenge
+        if packet.startswith(stage_recovery.PREFIX) and len(packet) <= 4096:
+            request = json.loads(
+                packet[len(stage_recovery.PREFIX) :], object_pairs_hook=pairs
+            )
+            raw = stage_recovery.snapshot(journal, peer, lane, trusted, request)
+            return transport.Reply(hmac.digest(key, packet + raw, "sha256") + raw)
         if not packet.startswith((HELLO, REGISTER)) or len(packet) > 4096:
             raise ValueError("invalid enrollment packet")
         prefix = HELLO if packet.startswith(HELLO) else REGISTER
@@ -611,23 +618,7 @@ def handler(
 def _exchange(
     config: Path, lane: str, report: dict[str, Any] | None, binding: str = ""
 ) -> dict[str, Any]:
-    peer, port, context, pin, key = sender.connection(config)
-    name = str(setup.private_json(config)["server_name"])
-
-    def send(prefix: bytes, obj: dict[str, Any]) -> dict[str, Any]:
-        packet = prefix + routing.encode(obj)
-        reply = transport.transmit(
-            (peer, port), context, name, pin, packet, framed=True
-        )
-        if not hmac.compare_digest(
-            reply[:32], hmac.digest(key, packet + reply[32:], "sha256")
-        ):
-            raise ValueError("unverified enrollment response")
-        result: object = json.loads(reply[32:], object_pairs_hook=pairs)
-        if not isinstance(result, dict):
-            raise ValueError("invalid enrollment reply")
-        return cast(dict[str, Any], result)
-
+    send = sender.authenticated_sender(config)
     request = dict(lane=lane, nonce=os.urandom(32).hex())
     if binding:
         request["binding"] = binding

@@ -10,12 +10,39 @@ import json
 import os
 import ssl
 import stat
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any, cast
 
 from . import database, hybrid, outbox, transport
 from .fields import pairs
 from .receipt_keys import derive
 from .receiver import private_address
+
+
+def authenticated_sender(
+    config: Path,
+) -> Callable[[bytes, dict[str, Any]], dict[str, Any]]:
+    from . import routing, setup
+
+    peer, port, context, pin, key = connection(config)
+    name = str(setup.private_json(config)["server_name"])
+
+    def send(prefix: bytes, obj: dict[str, Any]) -> dict[str, Any]:
+        packet = prefix + routing.encode(obj)
+        reply = transport.transmit(
+            (peer, port), context, name, pin, packet, framed=True
+        )
+        if not hmac.compare_digest(
+            reply[:32], hmac.digest(key, packet + reply[32:], "sha256")
+        ):
+            raise ValueError("unverified enrollment response")
+        result: object = json.loads(reply[32:], object_pairs_hook=pairs)
+        if not isinstance(result, dict):
+            raise ValueError("invalid enrollment reply")
+        return cast(dict[str, Any], result)
+
+    return send
 
 
 def qualified(root: Path, task: str) -> bytes:

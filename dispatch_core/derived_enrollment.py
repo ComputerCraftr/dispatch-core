@@ -14,7 +14,7 @@ from . import routing, workloads
 from .fields import fields, pairs
 
 
-def _selection(raw: str, caps: object) -> None:
+def validate_selection(raw: str, caps: object) -> None:
     selection = json.loads(raw, object_pairs_hook=pairs)
     selection = fields(selection, {"role", "paths", "caps"})
     if routing.encode(selection).decode() != raw or selection["caps"] != caps:
@@ -102,7 +102,7 @@ def derive(
         for key in ("cpu", "memory", "disk", "timeout")
     ):
         raise ValueError("stage caps exceed prior registration")
-    _selection(inputs["selection"], new["caps"])
+    validate_selection(inputs["selection"], new["caps"])
     _, templates = stage_templates("DISPATCH_PARAMETERS_FILE")
     executor = workloads.capability_fingerprint(
         templates,
