@@ -18,6 +18,7 @@ MODULES = (
     "test_opencode_receipt",
     "test_opencode_profile",
     "test_void_package",
+    "test_void_recipe",
 )
 
 

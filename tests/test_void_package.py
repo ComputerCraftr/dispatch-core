@@ -61,7 +61,7 @@ class VoidPreflightTests(unittest.TestCase):
                     preflight.check_archive(root)
 
     def test_recipe_is_restricted_and_pinned(self) -> None:
-        recipe = (_PATH.parent / "chatgpt-bin/template").read_text()
+        recipe = (_PATH.parent / "srcpkgs/chatgpt-bin/template").read_text()
         self.assertIn('archs="x86_64"', recipe)
         self.assertIn("restricted=yes", recipe)
         self.assertIn("repository=nonfree", recipe)
